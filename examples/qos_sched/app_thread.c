@@ -709,7 +709,7 @@ qbc_budget(struct qbc_state *q, uint16_t port, int txq, uint32_t b_req,
 	q->u = u;
 	q->have_u = true;
 
-	if (cbc_limit != 0) {		/* fixed H */
+	if (cbc_limit != 0 && q->have_u0) {	/* fixed H */
 		q->h = cbc_limit;
 		q->h_valid = true;
 	}
