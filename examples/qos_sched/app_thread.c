@@ -624,6 +624,11 @@ fresh_tx(struct thread_conf *conf, pending_tc_stats_t *s, struct pending_q *pq,
  *   H >= QBC_H_FLOOR_STEPS * Delta (enforced in budget and update)
  * With the default of 2 steps, a counter stuck one Delta above empty still
  * leaves a budget of at least Delta.
+ *
+ * Fixed H (16 Nov 2026): --cbc-limit H > 0 also sets QBC's boundary, H = H
+ * (packets of U', at least the floor), and turns off learning, so a sweep of H
+ * places the window L_lo <= H <= L_hi on the Octeon as fixed L does for CBC.
+ * --cbc-limit 0 (default) keeps the learned H.
  */
 #ifndef QBC_H_FLOOR_STEPS
 #define QBC_H_FLOOR_STEPS 2u
@@ -704,6 +709,10 @@ qbc_budget(struct qbc_state *q, uint16_t port, int txq, uint32_t b_req,
 	q->u = u;
 	q->have_u = true;
 
+	if (cbc_limit != 0) {		/* fixed H */
+		q->h = cbc_limit;
+		q->h_valid = true;
+	}
 	/* H floor also applies here: a counter stuck since start-up must not
 	 * hold B_cap at 0 */
 	if (!q->h_valid)
@@ -723,6 +732,8 @@ qbc_update(struct qbc_state *q, uint32_t b_tx, uint32_t b_sent,
 	if (b_sent > 0)
 		q->sent_any = true;
 
+	if (cbc_limit != 0)		/* fixed H: no learning */
+		return;
 	if (!q->have_u || b_tx == 0)
 		return;
 
@@ -1327,6 +1338,9 @@ app_mixed_thread_ctrl(struct thread_conf **confs, enum ctrl_kind kind,
 		printf("CBC/BQL: N_desc=%" PRIu64 " L in [%u, %u] eps=%u T_poll=%u us "
 		       "hold=%u us busy=%u\n", n_desc, bql_min, bql_max, bql_eps, cbc_poll_us,
 		       cbc_bql_hold_us, cbc_bql_busy);
+	if (kind == CTRL_QBC)
+		printf("QBC: H=%s (%u) floor=%u steps of Delta\n",
+		       cbc_limit ? "fixed" : "learned", cbc_limit, QBC_H_FLOOR_STEPS);
 	if (kind == CTRL_REJ)
 		printf("REJ: A=%u K=%u W_min=%u\n", rej_add_step, rej_grow_streak,
 				(uint32_t)REJ_MIN);

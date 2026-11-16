@@ -81,6 +81,7 @@ static const char usage[] =
 	"           preserving PAB, cbc_bql = CBC with an adaptive limit, as BQL)     \n"
 	"    --cbc-poll US : CBC completion poll period T_poll in us (default %u)       \n"
 	"    --cbc-limit L : CBC limit on outstanding packets per TxQ (default N_desc)  \n"
+	"                    QBC: fixed boundary H in packets (default: learned H)  \n"
 	"           cbc_bql: upper bound of the adaptive limit                       \n"
 	"    --cbc-bql-hold US : cbc_bql slack hold time before L shrinks (default %u) \n"
 	"    --cbc-bql-min L : cbc_bql lower bound of L (default 2 x tx_rs_thresh)     \n"
