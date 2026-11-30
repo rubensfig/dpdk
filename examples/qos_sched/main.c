@@ -18,6 +18,7 @@
 #include <rte_sched.h>
 
 #include "main.h"
+#include "qos_et.h"
 
 #define APP_MODE_NONE 0
 #define APP_RX_MODE   1
@@ -277,6 +278,7 @@ static void
 app_signal(int sig)
 {
 	signal(sig, SIG_DFL);
+	qos_et_shutdown();	/* save the trace if a window is open */
 	pf_cleanup();
 	fflush(stdout);
 	_exit(0);
@@ -294,6 +296,9 @@ main(int argc, char **argv)
 	ret = app_init();
 	if (ret < 0)
 		return -1;
+
+	/* EnergyTracer: no-op unless the EAL trace is on (--trace=qos.et.*) */
+	qos_et_init();
 
 	signal(SIGINT, app_signal);
 	signal(SIGTERM, app_signal);

@@ -17,6 +17,7 @@
 #include <rte_sched.h>
 
 #include "main.h"
+#include "qos_et.h"
 #include "pending_stats.h"
 
 /*
@@ -239,6 +240,7 @@ app_rx_thread(struct thread_conf **confs)
 	while ((conf = confs[conf_idx])) {
 		nb_rx = rte_eth_rx_burst(conf->rx_port, conf->rx_queue, rx_mbufs,
 				burst_conf.rx_burst);
+		qos_et_rx_tick(conf, nb_rx);	/* EnergyTracer, off by default */
 
 		if (likely(nb_rx != 0)) {
 			APP_STATS_ADD(conf->stat.nb_rx, nb_rx);
@@ -933,6 +935,8 @@ app_mixed_thread_pab(struct thread_conf **confs, bool ordered)
 
 	ctrl_stats_tick(cs, conf->sched_port, t_loop);
 
+	qos_et_wt_tick(conf, cs);	/* EnergyTracer, off by default */
+
 	/* RX → Scheduler enqueue */
 	nb_pkt_rec = rte_ring_sc_dequeue_burst(conf->rx_ring, (void **)mbufs, burst_conf.ring_burst, NULL);
 
@@ -1374,6 +1378,8 @@ app_mixed_thread_ctrl(struct thread_conf **confs, enum ctrl_kind kind,
 		uint32_t moved;	/* packets enqueued, retried or dequeued */
 
 		ctrl_stats_tick(cs, conf->sched_port, t_loop);
+
+		qos_et_wt_tick(conf, cs);	/* EnergyTracer, off by default */
 		moved = capacity_rx_to_sched(conf, mbufs, &cs->inst);
 		t_enq = stats_tsc();
 

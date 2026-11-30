@@ -20,5 +20,7 @@ sources = files(
         'init.c',
         'main.c',
         'pf_tree.c',
+        'qos_et.c',
+        'qos_et_trace.c',
         'stats.c',
 )

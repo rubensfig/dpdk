@@ -17,6 +17,7 @@
 #include <rte_string_fns.h>
 
 #include "main.h"
+#include "qos_et.h"
 
 #define APP_NAME "qos_sched"
 #define MAX_OPT_VALUES 8
@@ -116,6 +117,17 @@ static const char usage[] =
 	"    --txq-map hplp|pertc : scheduler TC -> NIC TX queue outside PF mode.     \n"
 	"           hplp: TC0 on queue 0, all other TCs share queue 1. pertc: TC i   \n"
 	"           on queue i. Default: hplp on iavf, pertc otherwise (cnxk)       \n"
+	"EnergyTracer (active only with the EAL options --trace=qos.et.* and     \n"
+	"    --trace-dir=DIR; anchor.txt and the CTF trace are written to DIR):   \n"
+	"    --et-start-ms MS : open the capture window MS after the first packet \n"
+	"           is received; -1 = only by telemetry /qos/et_start (default 5000)\n"
+	"    --et-dur-ms MS : close the window after MS and save the trace; 0 =    \n"
+	"           only by telemetry /qos/et_stop or at exit (default 2000)       \n"
+	"    --et-tick-us US : period of the qos.et.rx/qos.et.wt summary events    \n"
+	"           per lcore (default 10)                                        \n"
+	"    --et-pattern P[,P..] : tracepoints enabled in the window (default    \n"
+	"           qos.et.*; add lib.ethdev.rx.burst.* for per-poll events, needs\n"
+	"           a build with -Denable_trace_fp=true)                          \n"
 ;
 
 /* display usage */
@@ -354,6 +366,14 @@ enum {
 	OPT_WATCH_US_NUM,
 #define OPT_BACKLOG_US "backlog-us"
 	OPT_BACKLOG_US_NUM,
+#define OPT_ET_START "et-start-ms"
+	OPT_ET_START_NUM,
+#define OPT_ET_DUR "et-dur-ms"
+	OPT_ET_DUR_NUM,
+#define OPT_ET_TICK "et-tick-us"
+	OPT_ET_TICK_NUM,
+#define OPT_ET_PATTERN "et-pattern"
+	OPT_ET_PATTERN_NUM,
 };
 
 /*
@@ -431,8 +451,15 @@ app_parse_args(int argc, char **argv)
 		{OPT_WATCH_PIPES, 1, NULL, OPT_WATCH_PIPES_NUM},
 		{OPT_WATCH_US, 1, NULL, OPT_WATCH_US_NUM},
 		{OPT_BACKLOG_US, 1, NULL, OPT_BACKLOG_US_NUM},
+		{OPT_ET_START, 1, NULL, OPT_ET_START_NUM},
+		{OPT_ET_DUR, 1, NULL, OPT_ET_DUR_NUM},
+		{OPT_ET_TICK, 1, NULL, OPT_ET_TICK_NUM},
+		{OPT_ET_PATTERN, 1, NULL, OPT_ET_PATTERN_NUM},
 		{NULL,    0, 0,    0          }
 	};
+
+	/* EnergyTracer writes anchor.txt next to the EAL trace (--trace-dir) */
+	qos_et_capture_argv(argc, argv);
 
 	/* initialize EAL first */
 	ret = rte_eal_init(argc, argv);
@@ -678,6 +705,37 @@ app_parse_args(int argc, char **argv)
 					return -1;
 				}
 				backlog_us = (uint32_t)atoi(optarg);
+				break;
+
+			case OPT_ET_START_NUM:
+				if (atoi(optarg) < -1) {
+					RTE_LOG(ERR, APP, "Invalid --et-start-ms %s\n", optarg);
+					return -1;
+				}
+				qos_et_start_ms = atoi(optarg);
+				break;
+
+			case OPT_ET_DUR_NUM:
+				if (atoi(optarg) < 0) {
+					RTE_LOG(ERR, APP, "Invalid --et-dur-ms %s\n", optarg);
+					return -1;
+				}
+				qos_et_dur_ms = (uint32_t)atoi(optarg);
+				break;
+
+			case OPT_ET_TICK_NUM:
+				if (atoi(optarg) <= 0) {
+					RTE_LOG(ERR, APP, "Invalid --et-tick-us %s\n", optarg);
+					return -1;
+				}
+				qos_et_tick_us = (uint32_t)atoi(optarg);
+				break;
+
+			case OPT_ET_PATTERN_NUM:
+				if (qos_et_parse_pattern(optarg) < 0) {
+					RTE_LOG(ERR, APP, "Invalid --et-pattern %s\n", optarg);
+					return -1;
+				}
 				break;
 
 			default:
