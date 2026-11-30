@@ -25,4 +25,6 @@ EXPERIMENTAL {
 	rte_pmd_mlx5_external_tx_queue_id_unmap;
 	rte_pmd_mlx5_txq_dump_contexts;
 	rte_pmd_mlx5_rxq_dump_contexts;
+	# added in 24.11
+	rte_pmd_mlx5_txq_set_prio;
 };

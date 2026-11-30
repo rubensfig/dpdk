@@ -1297,6 +1297,38 @@ mlx5_get_txq_tis_num(struct rte_eth_dev *dev, uint16_t queue_idx)
 	struct mlx5_txq_data *txq_data = (*priv->txqs)[queue_idx];
 	int tis_idx = 0;
 
+	if (txq_data->tx_prio && !priv->sh->bond.n_port) {
+		struct mlx5_dev_ctx_shared *sh = priv->sh;
+		const unsigned int p = txq_data->tx_prio - 1;
+
+		MLX5_ASSERT(p < MLX5_TXQ_PRIO_N);
+		if (!sh->tis_prio[p]) {
+			struct mlx5_devx_tis_attr tis_attr = { 0 };
+
+			tis_attr.transport_domain = sh->td->id;
+			/*
+			 * As in the kernel mlx5e driver (one TIS per TC):
+			 * the TIS prio field carries the user priority in
+			 * bits [3:1]. The port maps the priority to a TC
+			 * (prio_tc), whose ETS/strict setting then applies.
+			 */
+			tis_attr.prio = p << 1;
+			sh->tis_prio[p] = mlx5_devx_cmd_create_tis(sh->cdev->ctx,
+								   &tis_attr);
+			if (!sh->tis_prio[p]) {
+				DRV_LOG(ERR, "port %u txq %u: cannot create TIS "
+					"for priority %u, using the default TIS",
+					dev->data->port_id, queue_idx, p);
+				return sh->tis[0]->id;
+			}
+		}
+		DRV_LOG(INFO, "port %u txq %u uses the TIS of priority %u",
+			dev->data->port_id, queue_idx, p);
+		return sh->tis_prio[p]->id;
+	}
+	if (txq_data->tx_prio)
+		DRV_LOG(WARNING, "port %u txq %u: Tx priority is ignored "
+			"with bonding", dev->data->port_id, queue_idx);
 	if (priv->sh->bond.n_port) {
 		if (txq_data->tx_aggr_affinity) {
 			tis_idx = txq_data->tx_aggr_affinity;

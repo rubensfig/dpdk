@@ -8,6 +8,10 @@
 
 allow_experimental_apis = true
 deps += ['sched', 'cfgfile']
+# mlx5 (BlueField-3): per-queue Tx priority, see pf_tree.c
+if dpdk_conf.has('RTE_NET_MLX5')
+    deps += 'net_mlx5'
+endif
 sources = files(
         'app_thread.c',
         'args.c',

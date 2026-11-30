@@ -35,6 +35,9 @@
  */
 #define MLX5_TX_COMP_MAX_CQE 2u
 
+/* Number of user priorities a Tx queue can be bound to (IEEE 802.1p). */
+#define MLX5_TXQ_PRIO_N 8
+
 /*
  * If defined, only use software counters. The PMD will never ask the hardware
  * for these, and many of them won't be available.

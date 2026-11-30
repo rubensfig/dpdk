@@ -1602,6 +1602,7 @@ err_secondary:
 	eth_dev->rx_descriptor_status = mlx5_rx_descriptor_status;
 	eth_dev->tx_descriptor_status = mlx5_tx_descriptor_status;
 	eth_dev->rx_queue_count = mlx5_rx_queue_count;
+	eth_dev->tx_queue_count = mlx5_tx_queue_count;
 	/* Register MAC address. */
 	claim_zero(mlx5_mac_addr_add(eth_dev, &mac, 0, 0));
 	if (sh->dev_cap.vf && sh->config.vf_nl_en)

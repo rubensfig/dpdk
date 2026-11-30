@@ -1484,6 +1484,44 @@ int mlx5_map_aggr_tx_affinity(struct rte_eth_dev *dev, uint16_t tx_queue_id,
 	return 0;
 }
 
+int
+rte_pmd_mlx5_txq_set_prio(uint16_t port_id, uint16_t queue_id, int prio)
+{
+	struct rte_eth_dev *dev;
+	struct mlx5_priv *priv;
+	struct mlx5_txq_data *txq;
+
+	if (!rte_eth_dev_is_valid_port(port_id))
+		return -ENODEV;
+	dev = &rte_eth_devices[port_id];
+	if (dev->dev_ops != &mlx5_dev_ops &&
+	    dev->dev_ops != &mlx5_dev_ops_isolate)
+		return -ENOTSUP;
+	priv = dev->data->dev_private;
+	if (!mlx5_devx_obj_ops_en(priv->sh)) {
+		DRV_LOG(ERR, "port %u: Tx priority needs DevX.", port_id);
+		return -ENOTSUP;
+	}
+	if (dev->data->dev_started) {
+		DRV_LOG(ERR, "port %u: set the Tx priority before the port "
+			"starts.", port_id);
+		return -EBUSY;
+	}
+	if (queue_id >= priv->txqs_n)
+		return -EINVAL;
+	txq = (*priv->txqs)[queue_id];
+	if (txq == NULL)
+		return -EINVAL;
+	if (container_of(txq, struct mlx5_txq_ctrl, txq)->is_hairpin)
+		return -EINVAL;
+	if (prio < -1 || prio >= (int)MLX5_TXQ_PRIO_N)
+		return -EINVAL;
+	txq->tx_prio = (uint8_t)(prio + 1);
+	DRV_LOG(DEBUG, "port %u txq %u: Tx priority %d", port_id, queue_id,
+		prio);
+	return 0;
+}
+
 /**
  * Validate given external TxQ rte_flow index, and get pointer to concurrent
  * external TxQ object to map/unmap.

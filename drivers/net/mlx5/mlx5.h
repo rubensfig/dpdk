@@ -1604,6 +1604,8 @@ struct mlx5_dev_ctx_shared {
 	struct rte_intr_handle *intr_handle_nl; /* Netlink interrupt handler. */
 	void *devx_comp; /* DEVX async comp obj. */
 	struct mlx5_devx_obj *tis[16]; /* TIS object. */
+	/* TIS per user priority, created on demand (rte_pmd_mlx5_txq_set_prio). */
+	struct mlx5_devx_obj *tis_prio[MLX5_TXQ_PRIO_N];
 	struct mlx5_devx_obj *td; /* Transport domain. */
 	struct mlx5_lag lag; /* LAG attributes */
 	struct mlx5_uar tx_uar; /* DevX UAR for Tx and Txpp and ASO SQs. */

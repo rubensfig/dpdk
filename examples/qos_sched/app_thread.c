@@ -709,6 +709,13 @@ qbc_budget(struct qbc_state *q, uint16_t port, int txq, uint32_t b_req,
 	q->u = u;
 	q->have_u = true;
 
+	/*
+	 * Fixed H (16 Nov 2026, fix): only once U0 is known. Before the first
+	 * accepted packet U' is the raw counter (cnxk: SQB count, not 0 when
+	 * empty), so a fixed H at or below that offset gave B_cap = 0, nothing
+	 * was ever sent, U0 was never learned and the queue deadlocked
+	 * (100% loss at H = 126). Until then, send B_req as the learned mode does.
+	 */
 	if (cbc_limit != 0 && q->have_u0) {	/* fixed H */
 		q->h = cbc_limit;
 		q->h_valid = true;
@@ -1283,6 +1290,16 @@ app_mixed_thread_ctrl(struct thread_conf **confs, enum ctrl_kind kind,
 	 * PMD configured for the first TxQ (all TxQs share one tx_conf) */
 	uint32_t bql_eps = 32, bql_min = 0, bql_max = (uint32_t)cbc_l;
 	const uint64_t bql_hold_tsc = (rte_get_tsc_hz() * cbc_bql_hold_us) / 1000000ULL;
+	/*
+	 * Completion source of CBC. ice: C += rte_eth_tx_done_cleanup(), exact
+	 * because L_max keeps tx_burst from reclaiming on its own. mlx5
+	 * (BlueField-3): tx_burst reaps CQEs at every call, so a sum of cleanup
+	 * results misses completions; CBC reads the occupancy instead,
+	 * C = Q - rte_eth_tx_queue_count(). mlx5 reports no tx_rs_thresh and
+	 * tx_free_thresh: eps stays 32, its completion request interval
+	 * (MLX5_TX_COMP_THRESH), and L_max = N_desc - eps.
+	 */
+	const bool cbc_occ = pf_is_mlx5(confs[0]->tx_port);
 
 	if (bql) {
 		struct rte_eth_txq_info qi;
@@ -1331,6 +1348,10 @@ app_mixed_thread_ctrl(struct thread_conf **confs, enum ctrl_kind kind,
 		ctrl_stats_init_gauges(&container_of(confs[i], struct flow_conf,
 				wt_thread)->cs);
 
+	if (kind == CTRL_CBC)
+		printf("CBC: completions from %s\n", cbc_occ ?
+		       "the TxQ occupancy (rte_eth_tx_queue_count, mlx5)" :
+		       "rte_eth_tx_done_cleanup");
 	if (kind == CTRL_CBC && !bql)
 		printf("CBC: N_desc=%" PRIu64 " L=%" PRIu64 " T_poll=%u us\n", n_desc, cbc_l,
 		       cbc_poll_us);
@@ -1385,9 +1406,23 @@ app_mixed_thread_ctrl(struct thread_conf **confs, enum ctrl_kind kind,
 					if ((c->q != c->c || (bql && c->limited)) &&
 					    now - c->last_poll_tsc >= poll_tsc) {
 						uint64_t t_fb = stats_tsc();
-						int freed = c->q == c->c ? 0 :
-							rte_eth_tx_done_cleanup(conf->tx_port,
+						int freed;
+
+						if (c->q == c->c) {
+							freed = 0;
+						} else if (cbc_occ) {
+							/* mlx5: C = Q - occupancy */
+							int n = rte_eth_tx_queue_count(conf->tx_port,
+								conf->txq_base + q);
+							uint64_t out = c->q - c->c;
+
+							freed = n < 0 ? n :
+								out > (uint64_t)n ?
+								(int)(out - (uint64_t)n) : 0;
+						} else {
+							freed = rte_eth_tx_done_cleanup(conf->tx_port,
 								conf->txq_base + q, 0);
+						}
 
 						if (likely(stats_on)) {
 							cs->tc[tc].fb_cyc += rte_rdtsc() - t_fb;
@@ -1399,8 +1434,10 @@ app_mixed_thread_ctrl(struct thread_conf **confs, enum ctrl_kind kind,
 						if (freed > 0) {
 							c->c = RTE_MIN(c->c + (uint64_t)freed, c->q);
 						} else if (unlikely(freed < 0 && !warned)) {
-							printf("CBC: rte_eth_tx_done_cleanup(port %u, txq %d) "
+							printf("CBC: %s(port %u, txq %d) "
 							       "failed (%d): no completions, CBC will stall\n",
+							       cbc_occ ? "rte_eth_tx_queue_count" :
+							       "rte_eth_tx_done_cleanup",
 							       conf->tx_port, conf->txq_base + q, freed);
 							warned = true;
 						}

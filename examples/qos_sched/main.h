@@ -198,6 +198,7 @@ int pf_parse_tc_map(const char *s);
 const char *pf_tree_name(void);
 void pf_init_ports(void);
 void pf_cleanup(void);
+bool pf_is_mlx5(uint16_t port);
 
 struct thread_stat
 {

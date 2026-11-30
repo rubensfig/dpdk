@@ -40,6 +40,9 @@
 #include <rte_log.h>
 #include <rte_malloc.h>
 #include <rte_tm.h>
+#ifdef RTE_NET_MLX5
+#include <rte_pmd_mlx5.h>
+#endif
 
 #include "main.h"
 
@@ -295,6 +298,86 @@ pf_tm_build(uint16_t port, uint16_t n_inst)
 	printf("PF tree port %u: committed\n", port);
 }
 
+/* ------------------------------------------------- mlx5 (BlueField-3) tree */
+
+bool
+pf_is_mlx5(uint16_t port)
+{
+	struct rte_eth_dev_info info;
+
+	return rte_eth_dev_info_get(port, &info) == 0 &&
+		strstr(info.driver_name, "mlx5") != NULL;
+}
+
+/*
+ * mlx5 has no rte_tm. The class-major tree is built from two NIC features:
+ *   - each TxQ is bound to a user priority (a TIS with that priority,
+ *     rte_pmd_mlx5_txq_set_prio); class c gets priority PF_NQ - 1 - c, so
+ *     class 0 (the highest) gets priority 7;
+ *   - the port maps priority p to TC p and serves the TCs in strict priority
+ *     (TC 7 first). This is port configuration, done outside DPDK:
+ *       mlnx_qos -i <netdev> --prio_tc=0,1,2,3,4,5,6,7 \
+ *                --tsa=strict,strict,strict,strict,strict,strict,strict,strict
+ *     The TxQs of one TC (one class of every instance) are served round
+ *     robin by the NIC, as the weight-1 leaves of the class tree on ice.
+ * There is no port shaper under the TCs: the link is the bottleneck.
+ */
+static void
+pf_mlx5_build(uint16_t port, uint16_t n_inst)
+{
+	if (pf_conf.shape != PF_TREE_CLASS)
+		rte_exit(EXIT_FAILURE, "PF tree port %u: mlx5 supports --pf-tree class "
+			 "or default only\n", port);
+	if (pf_conf.rate_gbps > 0)
+		printf("WARNING: PF tree port %u: mlx5 has no port shaper below the "
+		       "TCs; --pf-rate %.2f Gb/s is ignored, the link rate is C "
+		       "(lower it with the link speed, not with mlnx_qos -r)\n",
+		       port, pf_conf.rate_gbps);
+#ifdef RTE_NET_MLX5
+	for (uint16_t i = 0; i < n_inst; i++)
+		for (uint16_t c = 0; c < PF_NQ; c++) {
+			uint16_t q = (uint16_t)(i * PF_NQ + c);
+			int prio = PF_NQ - 1 - c;
+			int ret = rte_pmd_mlx5_txq_set_prio(port, q, prio);
+
+			if (ret)
+				rte_exit(EXIT_FAILURE, "PF tree port %u: txq %u -> prio %d: "
+					 "%d\n", port, q, prio, ret);
+		}
+	printf("PF tree port %u: mlx5 class-major, %u instances x %u queues, "
+	       "class c -> user priority %u - c; check that the port maps "
+	       "priority p to TC p in strict priority (mlnx_qos)\n",
+	       port, n_inst, PF_NQ, PF_NQ - 1);
+#else
+	RTE_SET_USED(n_inst);
+	rte_exit(EXIT_FAILURE, "PF tree port %u: built without net/mlx5\n", port);
+#endif
+}
+
+/*
+ * CBC on mlx5 reads the TxQ occupancy from elts, the mbufs the NIC has not
+ * completed. A packet whose data are fully inlined into the WQE is freed at
+ * tx_burst time and never enters elts, so the occupancy would miss it.
+ * Inlining is on by default from 8 TxQs on; the runs need it off:
+ *   -a <pci>,txq_inline_max=0,txq_inline_mpw=0
+ * (a minimal inline required by the NIC, txq_inline_min, keeps the mbuf and
+ * is harmless). The burst mode cannot tell full from minimal inlining, so
+ * this only warns.
+ */
+static void
+pf_mlx5_check_inline(uint16_t port)
+{
+	struct rte_eth_burst_mode mode;
+
+	if (rte_eth_tx_burst_mode_get(port, 0, &mode) != 0)
+		return;
+	printf("PF port %u: mlx5 Tx burst: %s\n", port, mode.info);
+	if (strstr(mode.info, "INLINE") != NULL)
+		printf("WARNING: PF port %u: mlx5 Tx inlining is on; CBC/QBC miss "
+		       "fully inlined packets. Use txq_inline_max=0,txq_inline_mpw=0 "
+		       "unless only txq_inline_min is set\n", port);
+}
+
 /* ---------------------------------------------------------------- RX steering */
 
 static void
@@ -423,7 +506,9 @@ pf_init_port(uint16_t port)
 		rte_eth_tx_buffer_init(tx_buffer[port][q], burst);
 	}
 
-	if (n_tx_inst && pf_conf.shape != PF_TREE_DEFAULT)
+	if (n_tx_inst && pf_conf.shape != PF_TREE_DEFAULT && pf_is_mlx5(port))
+		pf_mlx5_build(port, n_tx_inst);
+	else if (n_tx_inst && pf_conf.shape != PF_TREE_DEFAULT)
 		pf_tm_build(port, n_tx_inst);
 	else if (n_tx_inst)
 		printf("PF port %u: driver default Tx tree (--pf-tree default)\n", port);
@@ -431,6 +516,8 @@ pf_init_port(uint16_t port)
 	ret = rte_eth_dev_start(port);
 	if (ret)
 		rte_exit(EXIT_FAILURE, "PF port %u: start: %d\n", port, ret);
+	if (n_tx_inst && pf_is_mlx5(port))
+		pf_mlx5_check_inline(port);
 	/* instance MACs are not the port's own */
 	ret = rte_eth_promiscuous_enable(port);
 	if (ret)

@@ -286,6 +286,86 @@ mlx5_tx_descriptor_status(void *tx_queue, uint16_t offset)
 	return RTE_ETH_TX_DESC_DONE;
 }
 
+/**
+ * Reap every CQE the NIC has written so far.
+ *
+ * mlx5_tx_handle_completion() processes at most MLX5_TX_COMP_MAX_CQE
+ * CQEs per call, so a single call may leave completed WQEs behind. The
+ * loop stops when a call makes no progress (no CQE, or an error CQE
+ * that could not be handled yet), and after at most one pass over the CQ.
+ *
+ * @param txq
+ *   Pointer to TX queue structure.
+ */
+static void
+mlx5_tx_reap_all(struct mlx5_txq_data *__rte_restrict txq)
+{
+	unsigned int rounds = txq->cqe_s / MLX5_TX_COMP_MAX_CQE + 1;
+	uint16_t ci;
+
+	do {
+		ci = txq->cq_ci;
+		mlx5_tx_handle_completion(txq, 0);
+	} while (ci != txq->cq_ci && --rounds);
+}
+
+/**
+ * DPDK callback to get the number of used descriptors of a Tx queue.
+ *
+ * Reaps all available completions first, so the result is the number of
+ * elts (mbuf segments) handed to the NIC and not yet completed. The NIC
+ * reports completions every MLX5_TX_COMP_THRESH elts (or every
+ * wqe_s / MLX5_TX_COMP_THRESH_INLINE_DIV WQEBBs with inlining), so the
+ * count is exact at that granularity.
+ *
+ * Packets whose data were fully inlined into the WQE are freed at
+ * tx_burst time and are not stored in elts, so they are not counted.
+ * Disable full inlining (txq_inline_max=0, txq_inline_mpw=0) to count
+ * every packet.
+ *
+ * @param tx_queue
+ *   The Tx queue.
+ *
+ * @return
+ *   The number of used descriptors.
+ */
+int
+mlx5_tx_queue_count(void *tx_queue)
+{
+	struct mlx5_txq_data *__rte_restrict txq = tx_queue;
+
+	mlx5_tx_reap_all(txq);
+	return (uint16_t)(txq->elts_head - txq->elts_tail);
+}
+
+/**
+ * DPDK callback to free completed Tx mbufs.
+ *
+ * mlx5 frees mbufs only up to the last completion the NIC reported, so
+ * free_cnt is ignored and every completed mbuf is freed.
+ *
+ * Note: tx_burst also reaps completions, so the sum of the values returned
+ * here is not the number of completed packets. Use rte_eth_tx_queue_count()
+ * for the occupancy of the queue.
+ *
+ * @param tx_queue
+ *   The Tx queue.
+ * @param free_cnt
+ *   Ignored.
+ *
+ * @return
+ *   The number of elts freed by this call.
+ */
+int
+mlx5_tx_done_cleanup(void *tx_queue, uint32_t free_cnt __rte_unused)
+{
+	struct mlx5_txq_data *__rte_restrict txq = tx_queue;
+	uint16_t tail = txq->elts_tail;
+
+	mlx5_tx_reap_all(txq);
+	return (uint16_t)(txq->elts_tail - tail);
+}
+
 /*
  * Array of declared and compiled Tx burst function and corresponding
  * supported offloads set. The array is used to select the Tx burst

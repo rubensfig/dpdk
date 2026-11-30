@@ -415,6 +415,32 @@ __rte_experimental
 int
 rte_pmd_mlx5_txq_dump_contexts(uint16_t port_id, uint16_t queue_id, const char *filename);
 
+/**
+ * Bind a Tx queue to an IEEE 802.1p user priority.
+ *
+ * The queue is attached to a TIS that carries this priority. The port maps
+ * the priority to a traffic class (prio_tc, e.g. set with mlnx_qos or
+ * dcbnl), and the TC's ETS or strict-priority setting then schedules the
+ * queue against queues of other classes. Queues of the same TC are served
+ * round robin by the NIC.
+ *
+ * Call after rte_eth_tx_queue_setup() and before rte_eth_dev_start().
+ * Not supported with bonding (LAG) or without DevX.
+ *
+ * @param[in] port_id
+ *   Port ID.
+ * @param[in] queue_id
+ *   Tx queue ID.
+ * @param[in] prio
+ *   User priority 0..7, or -1 to restore the default TIS.
+ *
+ * @return
+ *   0 on success, -ENODEV, -ENOTSUP, -EBUSY (port started) or -EINVAL.
+ */
+__rte_experimental
+int
+rte_pmd_mlx5_txq_set_prio(uint16_t port_id, uint16_t queue_id, int prio);
+
 #ifdef __cplusplus
 }
 #endif

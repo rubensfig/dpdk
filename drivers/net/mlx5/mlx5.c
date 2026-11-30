@@ -1913,6 +1913,9 @@ error:
 		if (sh->tis[i])
 			claim_zero(mlx5_devx_cmd_destroy(sh->tis[i]));
 	} while (++i <= (uint32_t)sh->bond.n_port);
+	for (i = 0; i < MLX5_TXQ_PRIO_N; i++)
+		if (sh->tis_prio[i])
+			claim_zero(mlx5_devx_cmd_destroy(sh->tis_prio[i]));
 	if (sh->td)
 		claim_zero(mlx5_devx_cmd_destroy(sh->td));
 	if (sh->phdev)
@@ -2058,6 +2061,9 @@ mlx5_free_shared_dev_ctx(struct mlx5_dev_ctx_shared *sh)
 		if (sh->tis[i])
 			claim_zero(mlx5_devx_cmd_destroy(sh->tis[i]));
 	} while (++i <= sh->bond.n_port);
+	for (i = 0; i < MLX5_TXQ_PRIO_N; i++)
+		if (sh->tis_prio[i])
+			claim_zero(mlx5_devx_cmd_destroy(sh->tis_prio[i]));
 	if (sh->td)
 		claim_zero(mlx5_devx_cmd_destroy(sh->td));
 	MLX5_ASSERT(sh->geneve_tlv_option_resource == NULL);
@@ -2556,6 +2562,7 @@ const struct eth_dev_ops mlx5_dev_ops = {
 	.txq_info_get = mlx5_txq_info_get,
 	.rx_burst_mode_get = mlx5_rx_burst_mode_get,
 	.tx_burst_mode_get = mlx5_tx_burst_mode_get,
+	.tx_done_cleanup = mlx5_tx_done_cleanup,
 	.rx_queue_intr_enable = mlx5_rx_intr_enable,
 	.rx_queue_intr_disable = mlx5_rx_intr_disable,
 	.is_removed = mlx5_is_removed,
@@ -2651,6 +2658,7 @@ const struct eth_dev_ops mlx5_dev_ops_isolate = {
 	.txq_info_get = mlx5_txq_info_get,
 	.rx_burst_mode_get = mlx5_rx_burst_mode_get,
 	.tx_burst_mode_get = mlx5_tx_burst_mode_get,
+	.tx_done_cleanup = mlx5_tx_done_cleanup,
 	.rx_queue_intr_enable = mlx5_rx_intr_enable,
 	.rx_queue_intr_disable = mlx5_rx_intr_disable,
 	.is_removed = mlx5_is_removed,
