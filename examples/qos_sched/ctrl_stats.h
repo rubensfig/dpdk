@@ -21,9 +21,11 @@
 #include <stdint.h>
 #include <rte_common.h>
 #include <rte_cycles.h>
+#include <rte_lcore.h>
 #include <rte_sched.h>
 
 #include "pending_stats.h"	/* stats_on, stats_tsc() */
+#include "sched_pmu.h"		/* --sched-pmu */
 
 #define CS_N_TC RTE_SCHED_TRAFFIC_CLASSES_PER_PIPE
 
@@ -71,7 +73,20 @@
  *                   on per-flow reordering at the DUT. 0 by construction for
  *                   pab_op; also counted for none/qbc/cbc/rej.
  */
-#define CTRL_STATS_VERSION 6
+/*
+ *  7: sched   work profile of rte_sched_port_dequeue_tc() (struct
+ *             rte_sched_port_prof, rte_sched.h): per-call requested,
+ *             permitted and dequeued packets (sums and histograms), grinder
+ *             steps by state, pipe/TC visits, bitmap scans, refusals by
+ *             reason, exit reasons and cycles (total, resync, early-exit
+ *             checks, copy-out). Counters, never reset. Present only when
+ *             librte_sched is built with -Dsched_prof=true ("sched_prof": 0
+ *             otherwise).
+ *     pmu     with --sched-pmu: hardware counters summed over the
+ *             dequeue_tc calls (in_deq) and over the whole worker thread
+ *             (thread), see sched_pmu.h.
+ */
+#define CTRL_STATS_VERSION 7
 #define CS_UNSET (-1)
 
 struct ctrl_tc_stats {
@@ -174,6 +189,7 @@ struct ctrl_watch_stats {
 
 struct ctrl_stats {
 	struct ctrl_inst_stats inst;
+	struct ctrl_pmu_stats pmu;	/* --sched-pmu (version 7) */
 	struct ctrl_tc_stats tc[CS_N_TC];
 	/* watched pipes: configuration (set before the run) and state */
 	uint32_t n_watch;
@@ -223,6 +239,12 @@ ctrl_stats_init_gauges(struct ctrl_stats *cs)
 	cs->win_end = 0;
 	cs->watch_last = 0;
 	cs->backlog_last = 0;
+
+	/* called on the worker lcore: the PMU events count this thread */
+	char who[32];
+
+	snprintf(who, sizeof(who), "lcore %u", rte_lcore_id());
+	sched_pmu_open(&cs->pmu, who);
 }
 
 /*

@@ -15,6 +15,7 @@ DPDK_25 {
 	rte_sched_port_dequeue;
 	rte_sched_port_enqueue;
 	rte_sched_port_free;
+	rte_sched_port_prof_read;
 	rte_sched_port_get_memory_footprint;
 	rte_sched_port_pkt_read_color;
 	rte_sched_port_pkt_read_tree_path;

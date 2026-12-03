@@ -326,6 +326,9 @@ int
 telemetry_ctrl_stats(const char *cmd __rte_unused,
 		const char *params, struct rte_tel_data *d);
 int
+telemetry_sched_prof(const char *cmd __rte_unused,
+		const char *params, struct rte_tel_data *d);
+int
 telemetry_scenario(const char *cmd __rte_unused,
 		const char *params, struct rte_tel_data *d);
 int

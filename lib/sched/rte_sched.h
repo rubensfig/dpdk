@@ -581,6 +581,98 @@ rte_sched_port_dequeue(struct rte_sched_port *port, struct rte_mbuf **pkts, uint
 int
 rte_sched_port_dequeue_tc(struct rte_sched_port *port, struct rte_mbuf ***pkts, uint32_t n_pkts, uint32_t *capacity_pct, uint32_t *tc_counts);
 
+/*
+ * Work profile of rte_sched_port_dequeue_tc() (built with -Dsched_prof=true,
+ * RTE_SCHED_PROF). Splits the cost per dequeued packet into its parts:
+ *
+ *  batch size  per call: req = n_pkts, permitted = min(n_pkts, sum of the
+ *              per-TC allowances), deq = packets dequeued; sums and
+ *              histograms (rte_sched_prof_bin())
+ *  fixed cost  cyc_resync (time resync), cyc_allow (bitmap checks of the
+ *              early exit), cyc_copy (per-TC copy-out); with calls, the cost
+ *              paid once per call whatever its size
+ *  hierarchy   steps (grinder_handle() calls) by grinder state, pipe and TC
+ *  walk        visits, bitmap scans, visits that sent nothing; with deq,
+ *              the walk per packet
+ *  refusals    grinder_schedule() calls that sent nothing, by reason
+ *  exits       why each call ended
+ *
+ * All counters are monotonic, written by the lcore that dequeues and read by
+ * any thread with rte_sched_port_prof_read() (aligned 64-bit loads; a record
+ * may mix two calls). cyc_total - cyc_resync - cyc_allow - cyc_copy is the
+ * grinder loop. TSC reads add about 4 rdtsc per call, counted in cyc_total.
+ */
+#define RTE_SCHED_PROF_N_BINS 68	/* 0..63 exact, then [64,128) .. [512,inf) */
+
+/* histogram bin of a per-call packet count */
+static inline uint32_t
+rte_sched_prof_bin(uint32_t v)
+{
+	uint32_t b;
+
+	if (v < 64)
+		return v;
+	b = 64 + (31 - __builtin_clz(v)) - 6;	/* 64..127 -> 64, 128..255 -> 65 */
+	return b < RTE_SCHED_PROF_N_BINS ? b : RTE_SCHED_PROF_N_BINS - 1;
+}
+
+struct rte_sched_port_prof {
+	/* per call */
+	uint64_t calls;
+	uint64_t calls_empty;		/* dequeued nothing */
+	uint64_t req;			/* sum n_pkts */
+	uint64_t permitted;		/* sum min(n_pkts, sum allowances) */
+	uint64_t deq;			/* sum dequeued */
+	/* exit reasons, one per call */
+	uint64_t exit_entry;		/* nothing sendable at entry */
+	uint64_t exit_full;		/* n_pkts reached */
+	uint64_t exit_budget;		/* a TC ran out, nothing else sendable */
+	uint64_t exit_idle;		/* idle check found nothing sendable */
+	uint64_t exit_lap;		/* every subport hit an exception */
+	/* hierarchy walk */
+	uint64_t steps;			/* grinder_handle() calls */
+	uint64_t st_pipe;		/* in state PREFETCH_PIPE */
+	uint64_t st_tcqa;		/* PREFETCH_TC_QUEUE_ARRAYS */
+	uint64_t st_mbuf;		/* PREFETCH_MBUF */
+	uint64_t st_read;		/* READ_MBUF */
+	uint64_t pipe_visits;		/* pipes installed in a grinder */
+	uint64_t pipe_idle;		/* of those, evicted without a packet */
+	uint64_t pcache_hits;		/* pipe taken from the grinder pipe cache */
+	uint64_t bmp_scans;		/* rte_bitmap_scan() calls */
+	uint64_t bmp_empty;		/* that found no pipe */
+	uint64_t pipe_collide;		/* pipe group already in another grinder */
+	uint64_t tc_visits;		/* TCs installed (grinder_next_tc()) */
+	uint64_t pipe_exhaust;		/* pipe loop detected */
+	uint64_t subport_exc;		/* exceptions that moved to the next subport */
+	/* grinder_schedule() */
+	uint64_t sched_try;
+	uint64_t rej_lp_quantum;	/* LP round quantum used up */
+	uint64_t rej_budget;		/* TC allowance 0 */
+	uint64_t rej_credits;		/* subport/pipe/TC credits short */
+	/* early-exit bitmap checks */
+	uint64_t allow_checks;
+	/* TSC cycles */
+	uint64_t cyc_total;
+	uint64_t cyc_resync;
+	uint64_t cyc_allow;
+	uint64_t cyc_copy;
+	/* per-call histograms, rte_sched_prof_bin() */
+	uint64_t h_req[RTE_SCHED_PROF_N_BINS];
+	uint64_t h_permitted[RTE_SCHED_PROF_N_BINS];
+	uint64_t h_deq[RTE_SCHED_PROF_N_BINS];
+};
+
+/**
+ * Copy the work profile of a port.
+ *
+ * @return
+ *   0, -EINVAL on a NULL argument, -ENOTSUP when librte_sched was built
+ *   without -Dsched_prof=true (out is zeroed).
+ */
+int
+rte_sched_port_prof_read(struct rte_sched_port *port,
+	struct rte_sched_port_prof *out);
+
 /**
  * Hierarchical scheduler subport traffic class
  * oversubscription enable/disable.

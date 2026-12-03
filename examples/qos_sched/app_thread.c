@@ -984,7 +984,13 @@ app_mixed_thread_pab(struct thread_conf **confs, bool ordered)
 
 	/* ── Scheduler dequeue + fresh TX ───────────────────── */
 	memcpy(tc_offer, tc_ov, sizeof(tc_offer));
-	rte_sched_port_dequeue_tc(conf->sched_port, pkts, burst_conf.qos_dequeue, tc_ov, tc_counts);
+	{
+		uint64_t pmu_t[SCHED_PMU_N];
+
+		sched_pmu_begin(&cs->pmu, pmu_t);
+		rte_sched_port_dequeue_tc(conf->sched_port, pkts, burst_conf.qos_dequeue, tc_ov, tc_counts);
+		sched_pmu_end(&cs->pmu, pmu_t);
+	}
 	t_deq = stats_tsc();
 
 	for (int tc = 0; tc < RTE_SCHED_TRAFFIC_CLASSES_PER_PIPE; tc++) {
@@ -1464,8 +1470,14 @@ app_mixed_thread_ctrl(struct thread_conf **confs, enum ctrl_kind kind,
 		t_ctrl = stats_tsc();
 		memset(tc_counts, 0, sizeof(tc_counts));
 		memcpy(tc_offer, tc_ov, sizeof(tc_offer));
-		rte_sched_port_dequeue_tc(conf->sched_port, pkts, b_req, tc_ov,
-				tc_counts);
+		{
+			uint64_t pmu_t[SCHED_PMU_N];
+
+			sched_pmu_begin(&cs->pmu, pmu_t);
+			rte_sched_port_dequeue_tc(conf->sched_port, pkts, b_req,
+					tc_ov, tc_counts);
+			sched_pmu_end(&cs->pmu, pmu_t);
+		}
 		t_deq = stats_tsc();
 
 		for (int tc = 0; tc < N_SCHED_TC; tc++) {

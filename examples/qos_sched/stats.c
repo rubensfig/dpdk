@@ -504,6 +504,117 @@ parse_flow_id(const char *params)
 }
 
 /*
+ * /qos/sched_prof,<flow_id>: work profile of rte_sched_port_dequeue_tc() for
+ * one flow (ctrl_stats version 7, struct rte_sched_port_prof in rte_sched.h)
+ * and, with --sched-pmu, its hardware counters. Monotonic counters: difference
+ * two records. A separate command keeps /qos/ctrl_stats within the telemetry
+ * size limit.
+ *
+ *   sched_prof  1 if librte_sched counts (-Dsched_prof=true), else 0 and no
+ *               "sched" object
+ *   sched       the counters; h_req, h_permitted, h_deq are per-call
+ *               histograms, bin b = b packets for b < 64, then [64,128),
+ *               [128,256), [256,512), [512,inf); trailing empty bins cut
+ *   pmu         calls, unsched, in_deq (summed over the dequeue_tc calls),
+ *               thread (whole worker thread), arrays in the order of "events"
+ */
+static void
+tel_add_hist(struct rte_tel_data *d, const char *name, const uint64_t *h)
+{
+	struct rte_tel_data *a = rte_tel_data_alloc();
+	int last = -1;
+
+	if (a == NULL)
+		return;
+	for (int b = 0; b < RTE_SCHED_PROF_N_BINS; b++)
+		if (h[b])
+			last = b;
+	rte_tel_data_start_array(a, RTE_TEL_UINT_VAL);
+	for (int b = 0; b <= last; b++)
+		rte_tel_data_add_array_uint(a, h[b]);
+	rte_tel_data_add_dict_container(d, name, a, 0);
+}
+
+int
+telemetry_sched_prof(const char *cmd __rte_unused, const char *params,
+		struct rte_tel_data *d)
+{
+	int flow_id = parse_flow_id(params);
+
+	if (flow_id < 0)
+		return -EINVAL;
+
+	struct flow_conf *flow = &qos_conf[flow_id];
+	struct rte_sched_port_prof pr;
+	int rc = flow->sched_port != NULL ?
+		rte_sched_port_prof_read(flow->sched_port, &pr) : -EINVAL;
+
+	rte_tel_data_start_dict(d);
+	rte_tel_data_add_dict_uint(d, "tsc", rte_rdtsc());
+	rte_tel_data_add_dict_uint(d, "flow", (uint64_t)flow_id);
+	rte_tel_data_add_dict_uint(d, "sched_prof", rc == 0);
+
+	if (rc == 0) {
+		struct rte_tel_data *sd = rte_tel_data_alloc();
+
+		if (sd == NULL)
+			return -ENOMEM;
+		rte_tel_data_start_dict(sd);
+#define SP(f) rte_tel_data_add_dict_uint(sd, #f, pr.f)
+		SP(calls); SP(calls_empty); SP(req); SP(permitted); SP(deq);
+		SP(exit_entry); SP(exit_full); SP(exit_budget); SP(exit_idle);
+		SP(exit_lap);
+		SP(steps); SP(st_pipe); SP(st_tcqa); SP(st_mbuf); SP(st_read);
+		SP(pipe_visits); SP(pipe_idle); SP(pcache_hits); SP(bmp_scans);
+		SP(bmp_empty); SP(pipe_collide); SP(tc_visits); SP(pipe_exhaust);
+		SP(subport_exc);
+		SP(sched_try); SP(rej_lp_quantum); SP(rej_budget); SP(rej_credits);
+		SP(allow_checks);
+		SP(cyc_total); SP(cyc_resync); SP(cyc_allow); SP(cyc_copy);
+#undef SP
+		tel_add_hist(sd, "h_req", pr.h_req);
+		tel_add_hist(sd, "h_permitted", pr.h_permitted);
+		tel_add_hist(sd, "h_deq", pr.h_deq);
+		rte_tel_data_add_dict_container(d, "sched", sd, 0);
+	}
+
+	const struct ctrl_pmu_stats *pm = &flow->cs.pmu;
+
+	if (pm->on) {
+		struct rte_tel_data *pd = rte_tel_data_alloc();
+		struct rte_tel_data *ev = rte_tel_data_alloc();
+		struct rte_tel_data *in = rte_tel_data_alloc();
+		struct rte_tel_data *th = rte_tel_data_alloc();
+		uint64_t tot[SCHED_PMU_N];
+		bool have_tot = sched_pmu_thread_totals(pm, tot);
+
+		if (pd == NULL || ev == NULL || in == NULL || th == NULL) {
+			rte_tel_data_free(pd);
+			rte_tel_data_free(ev);
+			rte_tel_data_free(in);
+			rte_tel_data_free(th);
+			return 0;
+		}
+		rte_tel_data_start_dict(pd);
+		rte_tel_data_add_dict_uint(pd, "calls", pm->calls);
+		rte_tel_data_add_dict_uint(pd, "unsched", pm->unsched);
+		rte_tel_data_start_array(ev, RTE_TEL_STRING_VAL);
+		rte_tel_data_start_array(in, RTE_TEL_UINT_VAL);
+		rte_tel_data_start_array(th, RTE_TEL_UINT_VAL);
+		for (int i = 0; i < SCHED_PMU_N; i++) {
+			rte_tel_data_add_array_string(ev, sched_pmu_name[i]);
+			rte_tel_data_add_array_uint(in, pm->v[i]);
+			rte_tel_data_add_array_uint(th, have_tot ? tot[i] : 0);
+		}
+		rte_tel_data_add_dict_container(pd, "events", ev, 0);
+		rte_tel_data_add_dict_container(pd, "in_deq", in, 0);
+		rte_tel_data_add_dict_container(pd, "thread", th, 0);
+		rte_tel_data_add_dict_container(d, "pmu", pd, 0);
+	}
+	return 0;
+}
+
+/*
  * /qos/ctrl_stats,<flow_id>: one record of run telemetry for one flow
  * (instance). Counters are monotonic; difference two records over "tsc"
  * to get rates. Per-TC values are arrays indexed by TC.
@@ -763,6 +874,7 @@ telemetry_scenario(const char *cmd __rte_unused,
 	rte_tel_data_add_dict_string(d, "cfg_profile", buf);
 	rte_tel_data_add_dict_string(d, "build", __DATE__ " " __TIME__);
 	rte_tel_data_add_dict_uint(d, "ctrl_stats_version", CTRL_STATS_VERSION);
+	rte_tel_data_add_dict_uint(d, "sched_pmu", sched_pmu);
 	rte_tel_data_add_dict_uint(d, "tsc_hz", rte_get_tsc_hz());
 	rte_tel_data_add_dict_uint(d, "tsc", rte_rdtsc());
 	rte_tel_data_add_dict_uint(d, "nb_pfc", nb_pfc);

@@ -1093,6 +1093,8 @@ int app_init(void)
 				    "Pending queue stats. Params: flow_id[,tc]");
 	rte_telemetry_register_cmd("/qos/ctrl_stats", telemetry_ctrl_stats,
 				   "Controller run telemetry (monotonic). Params: flow_id");
+	rte_telemetry_register_cmd("/qos/sched_prof", telemetry_sched_prof,
+				   "Work profile of rte_sched_port_dequeue_tc and --sched-pmu counters (monotonic). Params: flow_id");
 	rte_telemetry_register_cmd("/qos/scenario", telemetry_scenario,
 				   "Static run configuration. No params");
 	rte_telemetry_register_cmd("/qos/pipe_stats", telemetry_pipe_stats,

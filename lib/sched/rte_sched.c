@@ -292,10 +292,29 @@ struct __rte_cache_aligned rte_sched_port {
 	uint32_t tc_pkts_out[RTE_SCHED_TRAFFIC_CLASSES_PER_PIPE];
 	uint32_t subport_id;
 
+#ifdef RTE_SCHED_PROF
+	/* work profile of rte_sched_port_dequeue_tc(), see rte_sched.h */
+	alignas(RTE_CACHE_LINE_SIZE) struct rte_sched_port_prof prof;
+#endif
+
 	/* Large data structures */
 	struct rte_sched_subport_profile *subport_profiles;
 	alignas(RTE_CACHE_LINE_SIZE) struct rte_sched_subport *subports[0];
 };
+
+/*
+ * Work profile (RTE_SCHED_PROF). PROF(port, f) bumps a counter; the macros
+ * compile to nothing without RTE_SCHED_PROF, so the default build is the
+ * unchanged scheduler.
+ */
+#ifdef RTE_SCHED_PROF
+#define PROF_ADD(port, f, v)	((port)->prof.f += (v))
+#define PROF_TSC()		rte_rdtsc()
+#else
+#define PROF_ADD(port, f, v)	do { } while (0)
+#define PROF_TSC()		0
+#endif
+#define PROF(port, f)		PROF_ADD(port, f, 1)
 
 enum rte_sched_subport_array {
 	e_RTE_SCHED_SUBPORT_ARRAY_PIPE = 0,
@@ -2691,27 +2710,36 @@ grinder_schedule(struct rte_sched_port *port,
 	 * budget left would otherwise burn subport/pipe/TC credits without
 	 * sending anything, on every grinder pass. */
 	/* LP round: at most RTE_SCHED_LP_QUANTUM LP packets per pipe and round */
+	PROF(port, sched_try);
 	if (capacity_pct && tc != 0) {
 		if (grinder->pipe->lp_round == subport->lp_round &&
 		    grinder->pipe->lp_cnt >= RTE_SCHED_LP_QUANTUM_ROUND) {
 			if (capacity_pct[tc] != 0)
 				subport->lp_refused = 1;
+			PROF(port, rej_lp_quantum);
 			return 0;
 		}
 		if (capacity_pct[tc] == 0) {
 			subport->lp_skipped = 1;	/* still owed a turn */
+			PROF(port, rej_budget);
 			return 0;
 		}
 	}
-	if (capacity_pct && capacity_pct[tc] == 0)
+	if (capacity_pct && capacity_pct[tc] == 0) {
+		PROF(port, rej_budget);
 		return 0;
+	}
 
 	if (subport->tc_ov_enabled) {
-		if (!grinder_credits_check_with_tc_ov(port, subport, pos))
+		if (!grinder_credits_check_with_tc_ov(port, subport, pos)) {
+			PROF(port, rej_credits);
 			return 0;
+		}
 	} else {
-		if (!grinder_credits_check(port, subport, pos))
+		if (!grinder_credits_check(port, subport, pos)) {
+			PROF(port, rej_credits);
 			return 0;
+		}
 	}
 
 	/* Advance port time */
@@ -2858,6 +2886,7 @@ grinder_next_tc(struct rte_sched_port *port,
 	if (grinder->tccache_r == grinder->tccache_w)
 		return 0;
 
+	PROF(port, tc_visits);
 	qindex = grinder->tccache_qindex[grinder->tccache_r];
 	qbase = rte_sched_subport_pipe_qbase(subport, qindex);
 	qsize = rte_sched_subport_pipe_qsize(port, subport, qindex);
@@ -2907,13 +2936,17 @@ grinder_next_pipe(struct rte_sched_port *port,
 		pipe_qmask = grinder->pcache_qmask[grinder->pcache_r];
 		pipe_qindex = grinder->pcache_qindex[grinder->pcache_r];
 		grinder->pcache_r++;
+		PROF(port, pcache_hits);
 	} else {
 		uint64_t bmp_slab = 0;
 		uint32_t bmp_pos = 0;
 
 		/* Get another non-empty pipe group */
-		if (unlikely(rte_bitmap_scan(subport->bmp, &bmp_pos, &bmp_slab) <= 0))
+		PROF(port, bmp_scans);
+		if (unlikely(rte_bitmap_scan(subport->bmp, &bmp_pos, &bmp_slab) <= 0)) {
+			PROF(port, bmp_empty);
 			return 0;
+		}
 
 #ifdef RTE_SCHED_DEBUG
 		debug_check_queue_slab(subport, bmp_pos, bmp_slab);
@@ -2941,8 +2974,10 @@ grinder_next_pipe(struct rte_sched_port *port,
 
 		/* Return if pipe group already in one of the other grinders */
 		subport->grinder_base_bmp_pos[pos] = RTE_SCHED_BMP_POS_INVALID;
-		if (unlikely(grinder_pipe_exists(subport, bmp_pos)))
+		if (unlikely(grinder_pipe_exists(subport, bmp_pos))) {
+			PROF(port, pipe_collide);
 			return 0;
+		}
 
 		subport->grinder_base_bmp_pos[pos] = bmp_pos;
 
@@ -2955,6 +2990,7 @@ grinder_next_pipe(struct rte_sched_port *port,
 	}
 
 	/* Install new pipe in the grinder */
+	PROF(port, pipe_visits);
 	grinder->pindex = pipe_qindex >> 4;
 	grinder->subport = subport;
 	grinder->pipe = subport->pipe + grinder->pindex;
@@ -2966,6 +3002,7 @@ grinder_next_pipe(struct rte_sched_port *port,
 
 	/* Check for pipe exhaustion */
 	if (grinder->pindex == subport->pipe_loop) {
+		PROF(port, pipe_exhaust);
 		subport->pipe_exhaustion = 1;
 		subport->pipe_loop = RTE_SCHED_PIPE_INVALID;
 	}
@@ -3110,9 +3147,11 @@ grinder_handle(struct rte_sched_port *port,
 {
 	struct rte_sched_grinder *grinder = subport->grinder + pos;
 
+	PROF(port, steps);
 	switch (grinder->state) {
 	case e_GRINDER_PREFETCH_PIPE:
 	{
+		PROF(port, st_pipe);
 		if (grinder_next_pipe(port, subport, pos)) {
 			grinder_prefetch_pipe(subport, pos);
 			subport->busy_grinders++;
@@ -3128,6 +3167,7 @@ grinder_handle(struct rte_sched_port *port,
 	{
 		struct rte_sched_pipe *pipe = grinder->pipe;
 
+		PROF(port, st_tcqa);
 		grinder->pipe_params = subport->pipe_profiles + pipe->profile;
 		grinder->subport_params = port->subport_profiles +
 						subport->profile;
@@ -3145,6 +3185,7 @@ grinder_handle(struct rte_sched_port *port,
 
 	case e_GRINDER_PREFETCH_MBUF:
 	{
+		PROF(port, st_mbuf);
 		grinder_prefetch_mbuf(subport, pos);
 
 		grinder->state = e_GRINDER_READ_MBUF;
@@ -3155,6 +3196,7 @@ grinder_handle(struct rte_sched_port *port,
 	{
 		uint32_t wrr_active, result = 0;
 
+		PROF(port, st_read);
 		result = grinder_schedule(port, subport, pos, capacity_pct);
 
 		wrr_active = (grinder->tc_index == RTE_SCHED_TRAFFIC_CLASS_BE);
@@ -3183,9 +3225,11 @@ grinder_handle(struct rte_sched_port *port,
 			return result;
 		}
 
-		if (grinder->productive == 0 &&
-		    subport->pipe_loop == RTE_SCHED_PIPE_INVALID)
-			subport->pipe_loop = grinder->pindex;
+		if (grinder->productive == 0) {
+			PROF(port, pipe_idle);
+			if (subport->pipe_loop == RTE_SCHED_PIPE_INVALID)
+				subport->pipe_loop = grinder->pindex;
+		}
 
 		grinder_evict(subport, pos);
 
@@ -3366,6 +3410,22 @@ port_has_allowed(struct rte_sched_port *port, uint64_t mask)
 	return 0;
 }
 
+/* port_has_allowed() with its calls and cycles in the work profile */
+static inline int
+port_has_allowed_prof(struct rte_sched_port *port, uint64_t mask)
+{
+#ifdef RTE_SCHED_PROF
+	uint64_t t0 = rte_rdtsc();
+	int r = port_has_allowed(port, mask);
+
+	port->prof.allow_checks++;
+	port->prof.cyc_allow += rte_rdtsc() - t0;
+	return r;
+#else
+	return port_has_allowed(port, mask);
+#endif
+}
+
 /* grinder_handle() calls without a packet before the bitmap is checked again
  * (about 4 calls per pipe visit, so ~8 pipe visits) */
 #define SCHED_DEQ_TC_IDLE_CHECK (4 * RTE_SCHED_PORT_N_GRINDERS)
@@ -3376,6 +3436,8 @@ rte_sched_port_dequeue_tc(struct rte_sched_port *port, struct rte_mbuf ***pkts, 
 	struct rte_sched_subport *subport;
 	uint32_t subport_id = port->subport_id;
 	uint32_t i, n_subports = 0, count;
+	const uint64_t prof_t0 = PROF_TSC();
+	uint64_t prof_t1;
 
 	// Reset counters at the start
     	for (int tc = 0; tc < RTE_SCHED_TRAFFIC_CLASSES_PER_PIPE; tc++) {
@@ -3384,6 +3446,26 @@ rte_sched_port_dequeue_tc(struct rte_sched_port *port, struct rte_mbuf ***pkts, 
 	port->n_pkts_out = 0;
 
 	rte_sched_port_time_resync(port);
+	PROF_ADD(port, cyc_resync, PROF_TSC() - prof_t0);
+
+#ifdef RTE_SCHED_PROF
+	{
+		uint64_t allow_sum = 0;
+		uint32_t permitted;
+
+		if (capacity_pct)
+			for (int tc = 0; tc < RTE_SCHED_TRAFFIC_CLASSES_PER_PIPE; tc++)
+				allow_sum += capacity_pct[tc];
+		else
+			allow_sum = n_pkts;
+		permitted = (uint32_t)RTE_MIN((uint64_t)n_pkts, allow_sum);
+		port->prof.calls++;
+		port->prof.req += n_pkts;
+		port->prof.permitted += permitted;
+		port->prof.h_req[rte_sched_prof_bin(n_pkts)]++;
+		port->prof.h_permitted[rte_sched_prof_bin(permitted)]++;
+	}
+#endif
 
 	/* Early exit: stop as soon as no queue of a TC with budget left holds
 	 * packets (see subport_has_allowed). Checked at the start, when a TC
@@ -3393,8 +3475,10 @@ rte_sched_port_dequeue_tc(struct rte_sched_port *port, struct rte_mbuf ***pkts, 
 	uint32_t idle = 0;
 
 	count = 0;
-	if (capacity_pct && !port_has_allowed(port, allowed))
+	if (capacity_pct && !port_has_allowed_prof(port, allowed)) {
+		PROF(port, exit_entry);
 		goto copy_out;
+	}
 
 	/* Take each queue in the grinder one step further */
 	for (i = 0; ; i++)  {
@@ -3407,6 +3491,7 @@ rte_sched_port_dequeue_tc(struct rte_sched_port *port, struct rte_mbuf ***pkts, 
 		count += sent;
 
 		if (count == n_pkts) {
+			PROF(port, exit_full);
 			subport_id++;
 
 			if (subport_id == port->n_subports_per_port)
@@ -3424,14 +3509,16 @@ rte_sched_port_dequeue_tc(struct rte_sched_port *port, struct rte_mbuf ***pkts, 
 				if (capacity_pct[tc] == 0) {
 					/* this TC's budget just ran out */
 					allowed = tc_allowed_mask(capacity_pct);
-					if (!port_has_allowed(port, allowed)) {
+					if (!port_has_allowed_prof(port, allowed)) {
+						PROF(port, exit_budget);
 						port->subport_id = subport_id;
 						break;
 					}
 				}
 			} else if (++idle >= SCHED_DEQ_TC_IDLE_CHECK) {
 				idle = 0;
-				if (!port_has_allowed(port, allowed)) {
+				if (!port_has_allowed_prof(port, allowed)) {
+					PROF(port, exit_idle);
 					port->subport_id = subport_id;
 					break;
 				}
@@ -3439,6 +3526,7 @@ rte_sched_port_dequeue_tc(struct rte_sched_port *port, struct rte_mbuf ***pkts, 
 		}
 
 		if (rte_sched_port_exceptions(subport, i >= RTE_SCHED_PORT_N_GRINDERS)) {
+			PROF(port, subport_exc);
 			i = 0;
 			subport_id++;
 			n_subports++;
@@ -3448,13 +3536,14 @@ rte_sched_port_dequeue_tc(struct rte_sched_port *port, struct rte_mbuf ***pkts, 
 			subport_id = 0;
 
 		if (n_subports == port->n_subports_per_port) {
+			PROF(port, exit_lap);
 			port->subport_id = subport_id;
 			break;
 		}
 	}
 
 copy_out:
-	;
+	prof_t1 = PROF_TSC();
 	uint32_t total = 0;
 	for (int tc = 0; tc < RTE_SCHED_TRAFFIC_CLASSES_PER_PIPE; tc++) {
 		if (port->tc_pkts_out[tc] > 0 && pkts[tc] != NULL && port->pkts_out_tc[tc] != NULL) {
@@ -3466,7 +3555,37 @@ copy_out:
 		}
 	}
 
+#ifdef RTE_SCHED_PROF
+	{
+		const uint64_t t2 = rte_rdtsc();
+
+		port->prof.deq += total;
+		port->prof.calls_empty += total == 0;
+		port->prof.h_deq[rte_sched_prof_bin(total)]++;
+		port->prof.cyc_copy += t2 - prof_t1;
+		port->prof.cyc_total += t2 - prof_t0;
+	}
+#else
+	RTE_SET_USED(prof_t0);
+	RTE_SET_USED(prof_t1);
+#endif
+
 	return total;
+}
+
+int
+rte_sched_port_prof_read(struct rte_sched_port *port,
+	struct rte_sched_port_prof *out)
+{
+	if (port == NULL || out == NULL)
+		return -EINVAL;
+#ifdef RTE_SCHED_PROF
+	*out = port->prof;
+	return 0;
+#else
+	memset(out, 0, sizeof(*out));
+	return -ENOTSUP;
+#endif
 }
 
 RTE_LOG_REGISTER_DEFAULT(sched_logtype, INFO);

@@ -16,3 +16,7 @@ headers = files(
         'rte_pie.h',
 )
 deps += ['mbuf', 'meter','net']
+
+if get_option('sched_prof')
+    cflags += '-DRTE_SCHED_PROF'
+endif

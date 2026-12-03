@@ -56,6 +56,8 @@ option('enable_stdatomic', type: 'boolean', value: false, description:
        'enable use of C11 stdatomic')
 option('enable_trace_fp', type: 'boolean', value: false, description:
        'enable fast path trace points.')
+option('sched_prof', type: 'boolean', value: false, description:
+       'librte_sched: count the work of rte_sched_port_dequeue_tc() (hierarchy walk, batch sizes, exit reasons, cycles), read with rte_sched_port_prof_read().')
 option('tests', type: 'boolean', value: true, description:
        'build unit tests')
 option('use_hpet', type: 'boolean', value: false, description:
