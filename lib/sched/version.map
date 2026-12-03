@@ -13,6 +13,7 @@ DPDK_25 {
 	rte_sched_pipe_config;
 	rte_sched_port_config;
 	rte_sched_port_dequeue;
+	rte_sched_port_elig_set;
 	rte_sched_port_enqueue;
 	rte_sched_port_free;
 	rte_sched_port_prof_read;

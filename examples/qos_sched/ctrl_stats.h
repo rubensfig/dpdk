@@ -82,6 +82,9 @@
  *             checks, copy-out). Counters, never reset. Present only when
  *             librte_sched is built with -Dsched_prof=true ("sched_prof": 0
  *             otherwise).
+ *             sched.elig_skip counts bitmap slabs passed over by
+ *             --sched-elig (eligibility-aware pipe selection);
+ *             /qos/scenario reports sched_elig.
  *     pmu     with --sched-pmu: hardware counters summed over the
  *             dequeue_tc calls (in_deq) and over the whole worker thread
  *             (thread), see sched_pmu.h.

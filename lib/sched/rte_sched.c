@@ -292,6 +292,13 @@ struct __rte_cache_aligned rte_sched_port {
 	uint32_t tc_pkts_out[RTE_SCHED_TRAFFIC_CLASSES_PER_PIPE];
 	uint32_t subport_id;
 
+	/* Eligibility-aware pipe selection (rte_sched_port_elig_set()): queue
+	 * bits of the bitmap that may be scheduled in this dequeue_tc() call,
+	 * i.e. of the TCs with budget left, repeated for the 4 pipes of a slab.
+	 * ~0 when off or outside dequeue_tc(). */
+	uint64_t elig_mask;
+	int elig_on;
+
 #ifdef RTE_SCHED_PROF
 	/* work profile of rte_sched_port_dequeue_tc(), see rte_sched.h */
 	alignas(RTE_CACHE_LINE_SIZE) struct rte_sched_port_prof prof;
@@ -1051,6 +1058,7 @@ rte_sched_port_config(struct rte_sched_port_params *params)
 
 	/* User parameters */
 	port->n_subports_per_port = params->n_subports_per_port;
+	port->elig_mask = ~0ULL;	/* eligibility-aware selection off */
 	port->n_subport_profiles = params->n_subport_profiles;
 	port->n_max_subport_profiles = params->n_max_subport_profiles;
 	port->n_pipes_per_subport = params->n_pipes_per_subport;
@@ -2924,6 +2932,14 @@ grinder_next_tc(struct rte_sched_port *port,
 	return 1;
 }
 
+/* queue bits of the LP TCs (all but TC0) in a bitmap slab of 4 pipes */
+#define ELIG_LP_BITS (~0x0001000100010001ULL)
+/* slabs passed over per grinder step before it gives up (eligibility-aware) */
+#define ELIG_SCAN_MAX 32
+/* guard for eligibility-aware selection: grinder steps per dequeue_tc() call
+ * (a backlogged call takes ~6k steps without it, see sched.steps) */
+#define ELIG_STEP_MAX (1u << 16)
+
 static inline int
 grinder_next_pipe(struct rte_sched_port *port,
 	struct rte_sched_subport *subport, uint32_t pos)
@@ -2940,37 +2956,88 @@ grinder_next_pipe(struct rte_sched_port *port,
 	} else {
 		uint64_t bmp_slab = 0;
 		uint32_t bmp_pos = 0;
+		uint32_t n_scan = 0;
 
-		/* Get another non-empty pipe group */
-		PROF(port, bmp_scans);
-		if (unlikely(rte_bitmap_scan(subport->bmp, &bmp_pos, &bmp_slab) <= 0)) {
-			PROF(port, bmp_empty);
-			return 0;
-		}
+		/* eligibility-aware: the grinder holds no pipe group while it
+		 * looks for one, so a group it held before does not block the
+		 * other grinders (grinder_pipe_exists()) when the search below
+		 * gives up (off: unchanged, released after a successful scan) */
+		if (port->elig_on)
+			subport->grinder_base_bmp_pos[pos] = RTE_SCHED_BMP_POS_INVALID;
+
+		for (;;) {
+			/* Get another non-empty pipe group */
+			PROF(port, bmp_scans);
+			if (unlikely(rte_bitmap_scan(subport->bmp, &bmp_pos, &bmp_slab) <= 0)) {
+				PROF(port, bmp_empty);
+				return 0;
+			}
 
 #ifdef RTE_SCHED_DEBUG
-		debug_check_queue_slab(subport, bmp_pos, bmp_slab);
+			debug_check_queue_slab(subport, bmp_pos, bmp_slab);
 #endif
 
-		/* LP round: the scan runs in ascending position and wraps (a read
-		 * at or below the last position, also when all active pipes share
-		 * one slab). A pass that refused served pipes with budget left and
-		 * skipped no unserved pipe for lack of budget: every backlogged
-		 * pipe has had its turn, start the next round. */
-		if (bmp_pos <= subport->lp_last_pos) {
-			/* fallback only: a whole pass refused served pipes, sent no
-			 * LP and skipped nothing for lack of budget, so the pipes
-			 * still owed a turn cannot use it (e.g. out of TC credits) */
-			if (subport->lp_refused && !subport->lp_skipped &&
-			    !subport->lp_sent) {
-				subport->lp_round++;
-				subport->lp_served = 0;
+			/* LP round: the scan runs in ascending position and wraps (a read
+			 * at or below the last position, also when all active pipes share
+			 * one slab). A pass that refused served pipes with budget left and
+			 * skipped no unserved pipe for lack of budget: every backlogged
+			 * pipe has had its turn, start the next round. */
+			if (bmp_pos <= subport->lp_last_pos) {
+				/* fallback only: a whole pass refused served pipes, sent no
+				 * LP and skipped nothing for lack of budget, so the pipes
+				 * still owed a turn cannot use it (e.g. out of TC credits) */
+				if (subport->lp_refused && !subport->lp_skipped &&
+				    !subport->lp_sent) {
+					subport->lp_round++;
+					subport->lp_served = 0;
+				}
+				subport->lp_refused = 0;
+				subport->lp_skipped = 0;
+				subport->lp_sent = 0;
 			}
-			subport->lp_refused = 0;
-			subport->lp_skipped = 0;
-			subport->lp_sent = 0;
+			subport->lp_last_pos = bmp_pos;
+
+			/*
+			 * Eligibility-aware selection: keep only the queues of TCs
+			 * with budget left, so a pipe whose backlog is all in TCs
+			 * without budget is never installed in a grinder (it would
+			 * be prefetched and then refused packet by packet). A slab
+			 * with nothing eligible is passed over; its queues stay in
+			 * the bitmap for a later call. LP queues passed over count
+			 * as pipes still owed a turn (lp_skipped), as when the
+			 * budget check refuses them, so the LP round is not
+			 * restarted over them. At most ELIG_SCAN_MAX slabs per
+			 * grinder step; the step then sends nothing and the caller's
+			 * idle check decides whether anything is left to send.
+			 */
+			if (likely(!port->elig_on))
+				break;
+			uint64_t masked = bmp_slab & port->elig_mask;
+
+			/* pipe loop detection: the marker pipe (first pipe that
+			 * sent nothing since the last packet) may have become
+			 * ineligible after it was marked (a pipe cached before a
+			 * budget ran out). It is then never installed again, so
+			 * reaching its slab with none of its queues eligible ends
+			 * the lap, as installing it would. */
+			if (subport->pipe_loop != RTE_SCHED_PIPE_INVALID &&
+			    (subport->pipe_loop >> 2) == (bmp_pos >> 6) &&
+			    ((masked >> ((subport->pipe_loop & 3) * 16)) & 0xFFFF) == 0) {
+				PROF(port, pipe_exhaust);
+				subport->pipe_exhaustion = 1;
+				subport->pipe_loop = RTE_SCHED_PIPE_INVALID;
+				return 0;
+			}
+			if (masked) {
+				bmp_slab = masked;
+				break;
+			}
+			PROF(port, elig_skip);
+			if (bmp_slab & ELIG_LP_BITS)
+				subport->lp_skipped = 1;
+			if (++n_scan >= ELIG_SCAN_MAX)
+				return 0;
 		}
-		subport->lp_last_pos = bmp_pos;
 
 		/* Return if pipe group already in one of the other grinders */
 		subport->grinder_base_bmp_pos[pos] = RTE_SCHED_BMP_POS_INVALID;
@@ -3473,6 +3540,9 @@ rte_sched_port_dequeue_tc(struct rte_sched_port *port, struct rte_mbuf ***pkts, 
 	 * packet; while something is sendable the loop runs as before. */
 	uint64_t allowed = capacity_pct ? tc_allowed_mask(capacity_pct) : 0;
 	uint32_t idle = 0;
+	uint32_t n_steps = 0;
+
+	port->elig_mask = capacity_pct ? allowed : ~0ULL;
 
 	count = 0;
 	if (capacity_pct && !port_has_allowed_prof(port, allowed)) {
@@ -3509,6 +3579,7 @@ rte_sched_port_dequeue_tc(struct rte_sched_port *port, struct rte_mbuf ***pkts, 
 				if (capacity_pct[tc] == 0) {
 					/* this TC's budget just ran out */
 					allowed = tc_allowed_mask(capacity_pct);
+					port->elig_mask = allowed;
 					if (!port_has_allowed_prof(port, allowed)) {
 						PROF(port, exit_budget);
 						port->subport_id = subport_id;
@@ -3523,6 +3594,15 @@ rte_sched_port_dequeue_tc(struct rte_sched_port *port, struct rte_mbuf ***pkts, 
 					break;
 				}
 			}
+		}
+
+		/* guard: end the call if the lap detection never fires (it
+		 * relies on installing the marker pipe again, which pipe
+		 * masking can prevent); counted, should stay 0 */
+		if (unlikely(port->elig_on && ++n_steps > ELIG_STEP_MAX)) {
+			PROF(port, elig_guard);
+			port->subport_id = subport_id;
+			break;
 		}
 
 		if (rte_sched_port_exceptions(subport, i >= RTE_SCHED_PORT_N_GRINDERS)) {
@@ -3569,8 +3649,19 @@ copy_out:
 	RTE_SET_USED(prof_t0);
 	RTE_SET_USED(prof_t1);
 #endif
+	port->elig_mask = ~0ULL;	/* rte_sched_port_dequeue() schedules every TC */
 
 	return total;
+}
+
+int
+rte_sched_port_elig_set(struct rte_sched_port *port, int on)
+{
+	if (port == NULL)
+		return -EINVAL;
+	port->elig_on = on != 0;
+	port->elig_mask = ~0ULL;
+	return 0;
 }
 
 int

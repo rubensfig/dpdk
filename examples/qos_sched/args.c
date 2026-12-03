@@ -32,6 +32,7 @@ uint32_t stats_win_ms = 100;
 uint32_t watch_us = 1000;
 uint32_t backlog_us = 100;
 bool sched_pmu = false;
+bool sched_elig = false;
 static uint32_t app_numa_mask;
 static uint64_t app_used_port_mask = 0;
 static uint64_t app_used_rx_port_mask = 0;
@@ -117,6 +118,9 @@ static const char usage[] =
 	"    --sched-pmu : count cycles, instructions, L1D/LLC load misses and branch \n"
 	"           misses around rte_sched_port_dequeue_tc (rdpmc, x86; needs     \n"
 	"           perf_event_paranoid <= 2 or root), in /qos/ctrl_stats pmu       \n"
+	"    --sched-elig : eligibility-aware pipe selection in rte_sched: pipes whose\n"
+	"           backlog is only in TCs without budget are passed over at the  \n"
+	"           bitmap instead of being visited and refused (default off)     \n"
 	"    --txq-map hplp|pertc : scheduler TC -> NIC TX queue outside PF mode.     \n"
 	"           hplp: TC0 on queue 0, all other TCs share queue 1. pertc: TC i   \n"
 	"           on queue i. Default: hplp on iavf, pertc otherwise (cnxk)       \n"
@@ -360,6 +364,8 @@ enum {
 	OPT_BACKLOG_US_NUM,
 #define OPT_SCHED_PMU "sched-pmu"
 	OPT_SCHED_PMU_NUM,
+#define OPT_SCHED_ELIG "sched-elig"
+	OPT_SCHED_ELIG_NUM,
 };
 
 /*
@@ -438,6 +444,7 @@ app_parse_args(int argc, char **argv)
 		{OPT_WATCH_US, 1, NULL, OPT_WATCH_US_NUM},
 		{OPT_BACKLOG_US, 1, NULL, OPT_BACKLOG_US_NUM},
 		{OPT_SCHED_PMU, 0, NULL, OPT_SCHED_PMU_NUM},
+		{OPT_SCHED_ELIG, 0, NULL, OPT_SCHED_ELIG_NUM},
 		{NULL,    0, 0,    0          }
 	};
 
@@ -689,6 +696,10 @@ app_parse_args(int argc, char **argv)
 
 			case OPT_SCHED_PMU_NUM:
 				sched_pmu = true;
+				break;
+
+			case OPT_SCHED_ELIG_NUM:
+				sched_elig = true;
 				break;
 
 			default:

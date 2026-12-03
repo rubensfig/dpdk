@@ -105,7 +105,7 @@ def main():
     print("\nwalk                 per call   per packet")
     for k in ("steps", "st_pipe", "st_tcqa", "st_mbuf", "st_read", "pipe_visits",
               "pipe_idle", "pcache_hits", "bmp_scans", "bmp_empty", "pipe_collide",
-              "tc_visits", "pipe_exhaust", "subport_exc", "allow_checks"):
+              "tc_visits", "pipe_exhaust", "subport_exc", "elig_skip", "elig_guard", "allow_checks"):
         print(f"  {k:18s} {d[k] / calls:9.2f}  {d[k] / pk:9.3f}")
     print("  cycles per grinder step: {:.1f}".format(loop / max(d["steps"], 1)))
 

@@ -567,7 +567,7 @@ telemetry_sched_prof(const char *cmd __rte_unused, const char *params,
 		SP(steps); SP(st_pipe); SP(st_tcqa); SP(st_mbuf); SP(st_read);
 		SP(pipe_visits); SP(pipe_idle); SP(pcache_hits); SP(bmp_scans);
 		SP(bmp_empty); SP(pipe_collide); SP(tc_visits); SP(pipe_exhaust);
-		SP(subport_exc);
+		SP(subport_exc); SP(elig_skip); SP(elig_guard);
 		SP(sched_try); SP(rej_lp_quantum); SP(rej_budget); SP(rej_credits);
 		SP(allow_checks);
 		SP(cyc_total); SP(cyc_resync); SP(cyc_allow); SP(cyc_copy);
@@ -875,6 +875,7 @@ telemetry_scenario(const char *cmd __rte_unused,
 	rte_tel_data_add_dict_string(d, "build", __DATE__ " " __TIME__);
 	rte_tel_data_add_dict_uint(d, "ctrl_stats_version", CTRL_STATS_VERSION);
 	rte_tel_data_add_dict_uint(d, "sched_pmu", sched_pmu);
+	rte_tel_data_add_dict_uint(d, "sched_elig", sched_elig);
 	rte_tel_data_add_dict_uint(d, "tsc_hz", rte_get_tsc_hz());
 	rte_tel_data_add_dict_uint(d, "tsc", rte_rdtsc());
 	rte_tel_data_add_dict_uint(d, "nb_pfc", nb_pfc);

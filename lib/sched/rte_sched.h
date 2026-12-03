@@ -643,6 +643,10 @@ struct rte_sched_port_prof {
 	uint64_t pipe_collide;		/* pipe group already in another grinder */
 	uint64_t tc_visits;		/* TCs installed (grinder_next_tc()) */
 	uint64_t pipe_exhaust;		/* pipe loop detected */
+	uint64_t elig_skip;		/* slabs passed over, nothing eligible
+					 * (rte_sched_port_elig_set()) */
+	uint64_t elig_guard;		/* calls ended by the step guard (should
+					 * stay 0) */
 	uint64_t subport_exc;		/* exceptions that moved to the next subport */
 	/* grinder_schedule() */
 	uint64_t sched_try;
@@ -661,6 +665,22 @@ struct rte_sched_port_prof {
 	uint64_t h_permitted[RTE_SCHED_PROF_N_BINS];
 	uint64_t h_deq[RTE_SCHED_PROF_N_BINS];
 };
+
+/**
+ * Eligibility-aware pipe selection for rte_sched_port_dequeue_tc().
+ *
+ * Off (default): the grinders install every backlogged pipe and refuse the
+ * packets of TCs whose budget (capacity_pct) is 0 one by one, so a call
+ * that still has budget for some TC walks every pipe whose backlog lies
+ * in the other TCs. On: pipe selection masks the bitmap with the TCs that
+ * still have budget, and such pipes are passed over at the cost of a slab
+ * read. Scheduling order among eligible queues is unchanged.
+ *
+ * @return
+ *   0, -EINVAL on a NULL port.
+ */
+int
+rte_sched_port_elig_set(struct rte_sched_port *port, int on);
 
 /**
  * Copy the work profile of a port.

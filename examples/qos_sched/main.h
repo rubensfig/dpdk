@@ -325,6 +325,9 @@ telemetry_pending_stats(const char *cmd __rte_unused,
 int
 telemetry_ctrl_stats(const char *cmd __rte_unused,
 		const char *params, struct rte_tel_data *d);
+/* --sched-elig (args.c): eligibility-aware pipe selection in rte_sched */
+extern bool sched_elig;
+
 int
 telemetry_sched_prof(const char *cmd __rte_unused,
 		const char *params, struct rte_tel_data *d);

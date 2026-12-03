@@ -907,6 +907,11 @@ app_init_sched_port(uint32_t portid, uint32_t socketid, uint32_t flow)
 	if (port == NULL){
 		rte_exit(EXIT_FAILURE, "Unable to config sched port\n");
 	}
+	/* --sched-elig: pass over pipes whose backlog is in TCs without budget */
+	rte_sched_port_elig_set(port, sched_elig);
+	if (sched_elig)
+		printf("sched port %u/%u: eligibility-aware pipe selection on\n",
+		       portid, flow);
 
 	for (subport = 0; subport < port_params.n_subports_per_port; subport ++) {
 		err = rte_sched_subport_config(port, subport,
