@@ -625,6 +625,13 @@ fresh_tx(struct thread_conf *conf, pending_tc_stats_t *s, struct pending_q *pq,
  * With the default of 2 steps, a counter stuck one Delta above empty still
  * leaves a budget of at least Delta.
  *
+ * U0 is only right if the queue drained at some point after the first send.
+ * Under overload from the start it may never drain, and U0 then holds the
+ * standing queue, which adds to every H (and to L with --cbc-src occupancy).
+ * --qbc-u0 N fixes U0 = N (cnxk idle SQ: 3 SQBs, 189; read it from the u0
+ * gauge of an idle run) and turns off learning: a placeholder 0 read before
+ * the HW first writes the counter must not lower it.
+ *
  * Fixed H (16 Nov 2026): --cbc-limit H > 0 also sets QBC's boundary, H = H
  * (packets of U', at least the floor), and turns off learning, so a sweep of H
  * places the window L_lo <= H <= L_hi on the Octeon as fixed L does for CBC.
@@ -658,10 +665,13 @@ qbc_gcd(uint32_t a, uint32_t b)
 	return a;
 }
 
-/* i) Observe queue state, ii) compute the transmission budget. */
-static inline uint32_t
-qbc_budget(struct qbc_state *q, uint16_t port, int txq, uint32_t b_req,
-		bool *warned)
+/*
+ * i) Observe queue state: U' = U - U0 and its step Delta. Returns false if the
+ * PMD has no queue count (the caller then runs without backpressure).
+ * Shared by QBC and by CBC with --cbc-src occupancy.
+ */
+static inline bool
+qbc_observe(struct qbc_state *q, uint16_t port, int txq, bool *warned)
 {
 	int count = rte_eth_tx_queue_count(port, txq);
 
@@ -673,7 +683,7 @@ qbc_budget(struct qbc_state *q, uint16_t port, int txq, uint32_t b_req,
 			*warned = true;
 		}
 		q->have_u = false;
-		return b_req;
+		return false;
 	}
 
 	uint32_t u_raw = (uint32_t)count;
@@ -682,7 +692,8 @@ qbc_budget(struct qbc_state *q, uint16_t port, int txq, uint32_t b_req,
 	 * PMD may report a placeholder (cnxk: zeroed fc word, 0). When U0
 	 * moves, H and U_prev move with it so they stay relative to the same U.
 	 */
-	if (unlikely(q->sent_any && (!q->have_u0 || u_raw < q->u0))) {
+	if (unlikely(qbc_u0_fixed == 0 && q->sent_any &&
+			(!q->have_u0 || u_raw < q->u0))) {
 		int64_t shift = (int64_t)q->u0 - (int64_t)u_raw; /* u0 = 0 if unset */
 
 		if (q->h_valid) {
@@ -708,9 +719,19 @@ qbc_budget(struct qbc_state *q, uint16_t port, int txq, uint32_t b_req,
 	q->have_prev = true;
 	q->u = u;
 	q->have_u = true;
+	return true;
+}
 
-	if (cbc_limit != 0 && q->have_u0) {	/* fixed H */
-		q->h = cbc_limit;
+/*
+ * ii) Transmission budget from the last observation. h_fixed > 0 sets H
+ * (packets of U') once U0 is known and turns QBC into a fixed limit on the
+ * queue occupancy; 0 keeps the learned H.
+ */
+static inline uint32_t
+qbc_cap(struct qbc_state *q, uint32_t b_req, uint32_t h_fixed)
+{
+	if (h_fixed != 0 && q->have_u0) {	/* fixed H */
+		q->h = h_fixed;
 		q->h_valid = true;
 	}
 	/* H floor also applies here: a counter stuck since start-up must not
@@ -719,9 +740,19 @@ qbc_budget(struct qbc_state *q, uint16_t port, int txq, uint32_t b_req,
 		return b_req;
 	if (q->delta > 0)
 		q->h = RTE_MAX(q->h, QBC_H_FLOOR_STEPS * q->delta);
-	if (u >= q->h)
+	if (q->u >= q->h)
 		return 0;
-	return RTE_MIN(q->h - u, b_req);
+	return RTE_MIN(q->h - q->u, b_req);
+}
+
+/* i) + ii) */
+static inline uint32_t
+qbc_budget(struct qbc_state *q, uint16_t port, int txq, uint32_t b_req,
+		uint32_t h_fixed, bool *warned)
+{
+	if (!qbc_observe(q, port, txq, warned))
+		return b_req;
+	return qbc_cap(q, b_req, h_fixed);
 }
 
 /* iv) Update the congestion boundary. */
@@ -781,6 +812,10 @@ struct cbc_state {
 	uint64_t slack_start;	/* TSC: start of the current slack hold window */
 	uint32_t lowest_slack;	/* smallest slack in the window, UINT32_MAX: none */
 	bool held;		/* L held packets back in the current hold window */
+	/* --cbc-src occupancy only */
+	bool occ_init;		/* u_last / q_prev / window set */
+	uint32_t u_last;	/* U' at the last change of the queue count */
+	uint32_t u_max;		/* largest U' in the hold window */
 };
 
 /*
@@ -854,6 +889,110 @@ cbc_bql_poll(struct cbc_state *c, uint64_t now, uint32_t freed, uint32_t eps,
 	c->limit = (uint32_t)RTE_MIN(RTE_MAX(limit, (uint64_t)l_min), (uint64_t)l_max);
 	c->limited = false;
 	c->q_prev = c->q;
+}
+
+/*
+ * CBC with --cbc-src occupancy (Octeon / cnxk): the outstanding count is the
+ * queue occupancy U' = U - U0 from rte_eth_tx_queue_count(), as observed by
+ * QBC (qbc_observe), instead of Q - C from polled completions. The PMD frees
+ * transmitted buffers in hardware and rte_eth_tx_done_cleanup() returns 0, so
+ * there are no completions to count; U' is read at every iteration, with no
+ * T_poll. U' moves in steps of Delta (cnxk: one SQB, 63 packets) and is
+ * rewritten by the HW only after a change of 2 SQBs (fc_hyst_bits = 1).
+ *
+ *   fixed L (--mode cbc):  B_cap = min(B_req, max(0, L - U')), i.e. QBC with a
+ *                          fixed H = L, floored at QBC_H_FLOOR_STEPS x Delta
+ *   adaptive (cbc_bql):    L adapted as below, then the same budget
+ *
+ * Adaptive L, with eps = QBC_H_FLOOR_STEPS x Delta (the hysteresis):
+ *   a change of U' takes the place of a completion poll. If the budget bound
+ *   since the last change and U' < eps (the queue nearly ran empty while
+ *   packets were held back), L grows by the packets drained since the last
+ *   change, D = (Q - Q_last) - (U' - U'_last), at least Delta.
+ *   Over the hold window (--cbc-bql-hold):
+ *     the budget bound at some iteration: the smallest U' seen while it bound
+ *       is a standing queue the NIC never needed; L shrinks by U'_min - eps
+ *       (not with --cbc-bql-busy)
+ *     it never bound: L shrinks to U'_max + eps
+ *   L stays within [max(--cbc-bql-min, eps), L_max], L_max = min(--cbc-limit,
+ *   N_desc). Keep N_desc (SQB credit) above L_max + 2 SQBs, so that the SQB
+ *   credit of tx_burst never binds before L.
+ */
+static inline void
+cbc_occ_bql_update(struct cbc_state *c, const struct qbc_state *s, uint64_t now,
+		uint32_t l_min, uint32_t l_max, uint64_t hold_tsc, bool busy,
+		struct ctrl_tc_stats *ts)
+{
+	const uint32_t step = s->delta ? s->delta : 1;
+	const uint32_t eps = QBC_H_FLOOR_STEPS * step;
+	const uint32_t u = s->u;
+	int64_t limit = c->limit;
+
+	if (unlikely(!c->occ_init)) {
+		c->occ_init = true;
+		c->u_last = u;
+		c->q_prev = c->q;
+		c->slack_start = now;
+		c->lowest_slack = UINT32_MAX;
+		c->u_max = 0;
+		c->held = false;
+		c->limited = false;
+		return;
+	}
+
+	if (u != c->u_last) {	/* the queue count moved: one feedback event */
+		int64_t drained = (int64_t)(c->q - c->q_prev) -
+				((int64_t)u - (int64_t)c->u_last);
+
+		if (likely(stats_on)) {
+			ts->polls++;
+			if (drained > 0)
+				ts->freed += (uint64_t)drained;
+		}
+		if (c->limited && u < eps) {	/* starved while held back */
+			limit += RTE_MAX(drained, (int64_t)step);
+			c->slack_start = now;
+			c->lowest_slack = UINT32_MAX;
+			c->u_max = 0;
+			c->held = false;
+			if (likely(stats_on))
+				ts->l_grown++;
+		}
+		c->u_last = u;
+		c->q_prev = c->q;
+		c->limited = false;
+	}
+
+	if (c->hungry) {	/* the budget bound at the last iteration */
+		c->held = true;
+		if (u < c->lowest_slack)
+			c->lowest_slack = u;
+	}
+	if (u > c->u_max)
+		c->u_max = u;
+
+	if (now - c->slack_start >= hold_tsc) {
+		int64_t before = limit;
+
+		if (c->held) {
+			if (!busy && c->lowest_slack != UINT32_MAX &&
+			    c->lowest_slack > eps)
+				limit -= c->lowest_slack - eps;
+		} else if ((int64_t)c->u_max + eps < limit) {
+			limit = (int64_t)c->u_max + eps;
+		}
+		if (likely(stats_on) && limit < before)
+			ts->l_shrunk++;
+		c->slack_start = now;
+		c->lowest_slack = UINT32_MAX;
+		c->u_max = 0;
+		c->held = false;
+	}
+
+	l_min = RTE_MAX(l_min, eps);
+	limit = RTE_MAX(limit, (int64_t)l_min);
+	limit = RTE_MIN(limit, (int64_t)l_max);
+	c->limit = (uint32_t)limit;
 }
 
 /* end CBC */
@@ -1265,6 +1404,8 @@ app_mixed_thread_ctrl(struct thread_conf **confs, enum ctrl_kind kind,
 
 	if (bql)
 		kind = CTRL_CBC;
+	/* CBC on the queue occupancy instead of completions (--cbc-src) */
+	const bool occ = kind == CTRL_CBC && cbc_src_occ != 0;
 
 	struct flow_conf *flow = container_of(confs[0], struct flow_conf, wt_thread);
 	pending_tc_stats_t *stats = flow->tc_stats;
@@ -1290,7 +1431,12 @@ app_mixed_thread_ctrl(struct thread_conf **confs, enum ctrl_kind kind,
 	uint32_t bql_eps = 32, bql_min = 0, bql_max = (uint32_t)cbc_l;
 	const uint64_t bql_hold_tsc = (rte_get_tsc_hz() * cbc_bql_hold_us) / 1000000ULL;
 
-	if (bql) {
+	if (bql && occ) {
+		/* no software reclaim: L_max is the configured limit; the floor of
+		 * 2 x Delta is applied once Delta is known */
+		bql_max = (uint32_t)cbc_l;
+		bql_min = RTE_MIN(cbc_bql_min, bql_max);
+	} else if (bql) {
 		struct rte_eth_txq_info qi;
 		uint32_t free_thresh = 32;
 
@@ -1318,6 +1464,12 @@ app_mixed_thread_ctrl(struct thread_conf **confs, enum ctrl_kind kind,
 	uint32_t pq_left[N_SCHED_TC];	/* retry queue after the retry step */
 
 	memset(qbc, 0, sizeof(qbc));
+	/* --qbc-u0: known empty-queue reading, not learned */
+	if (qbc_u0_fixed != 0)
+		for (int q = 0; q < N_TX_QUEUES; q++) {
+			qbc[q].u0 = qbc_u0_fixed;
+			qbc[q].have_u0 = true;
+		}
 	memset(cbc, 0, sizeof(cbc));
 	for (int q = 0; q < N_TX_QUEUES; q++) {
 		cbc[q].limit = bql ? bql_max : (uint32_t)cbc_l;
@@ -1337,10 +1489,17 @@ app_mixed_thread_ctrl(struct thread_conf **confs, enum ctrl_kind kind,
 		ctrl_stats_init_gauges(&container_of(confs[i], struct flow_conf,
 				wt_thread)->cs);
 
-	if (kind == CTRL_CBC && !bql)
+	if (occ && !bql)
+		printf("CBC (occupancy): N_desc=%" PRIu64 " L=%" PRIu64 " on U' = U - U0, "
+		       "floor %u x Delta, no T_poll\n", n_desc, cbc_l, QBC_H_FLOOR_STEPS);
+	if (occ && bql)
+		printf("CBC/BQL (occupancy): N_desc=%" PRIu64 " L in [max(%u, %u x Delta), %u] "
+		       "hold=%u us busy=%u, no T_poll\n", n_desc, bql_min, QBC_H_FLOOR_STEPS,
+		       bql_max, cbc_bql_hold_us, cbc_bql_busy);
+	if (kind == CTRL_CBC && !bql && !occ)
 		printf("CBC: N_desc=%" PRIu64 " L=%" PRIu64 " T_poll=%u us\n", n_desc, cbc_l,
 		       cbc_poll_us);
-	if (bql)
+	if (bql && !occ)
 		printf("CBC/BQL: N_desc=%" PRIu64 " L in [%u, %u] eps=%u T_poll=%u us "
 		       "hold=%u us busy=%u\n", n_desc, bql_min, bql_max, bql_eps, cbc_poll_us,
 		       cbc_bql_hold_us, cbc_bql_busy);
@@ -1381,10 +1540,31 @@ app_mixed_thread_ctrl(struct thread_conf **confs, enum ctrl_kind kind,
 				case CTRL_QBC:
 					cap = qbc_budget(&qbc[q], conf->tx_port,
 							conf->txq_base + q, b_req,
-							&warned);
+							cbc_limit, &warned);
 					break;
 				case CTRL_CBC: {
 					struct cbc_state *c = &cbc[q];
+
+					if (occ) {
+						struct qbc_state *s = &qbc[q];
+						uint64_t t_fb = stats_tsc();
+						bool ok = qbc_observe(s, conf->tx_port,
+								conf->txq_base + q, &warned);
+
+						if (likely(stats_on))
+							cs->tc[tc].fb_cyc += stats_tsc() - t_fb;
+						if (!ok) {
+							cap = b_req;
+							break;
+						}
+						if (bql && s->have_u0)
+							cbc_occ_bql_update(c, s, now, bql_min,
+									bql_max, bql_hold_tsc,
+									cbc_bql_busy != 0,
+									&cs->tc[tc]);
+						cap = qbc_cap(s, b_req, c->limit);
+						break;
+					}
 
 					/* CBC/BQL also polls an empty TxQ: an empty queue
 					 * while packets are held back is what grows L */
@@ -1434,8 +1614,21 @@ app_mixed_thread_ctrl(struct thread_conf **confs, enum ctrl_kind kind,
 				q_left[q] = cap;
 			}
 			if (kind == CTRL_CBC && likely(stats_on)) {
-				cs->tc[tc].q_minus_c = (int64_t)(cbc[q].q - cbc[q].c);
-				cs->tc[tc].l = cbc[q].limit;
+				if (occ) {
+					/* outstanding = U', L as applied (floored) */
+					const struct qbc_state *s = &qbc[q];
+
+					cs->tc[tc].q_minus_c = s->have_u ?
+						(int64_t)s->u : CS_UNSET;
+					cs->tc[tc].l = s->h_valid ? (int64_t)s->h :
+						(int64_t)cbc[q].limit;
+					cs->tc[tc].u = s->have_u ? (int64_t)s->u : CS_UNSET;
+					cs->tc[tc].u0 = s->have_u0 ? (int64_t)s->u0 : CS_UNSET;
+					cs->tc[tc].delta = s->delta;
+				} else {
+					cs->tc[tc].q_minus_c = (int64_t)(cbc[q].q - cbc[q].c);
+					cs->tc[tc].l = cbc[q].limit;
+				}
 			}
 
 			/* the TC may use what its queue has left */
@@ -1553,6 +1746,10 @@ app_mixed_thread_ctrl(struct thread_conf **confs, enum ctrl_kind kind,
 			}
 			case CTRL_CBC:
 				cbc[q].q += q_sent[q];
+				/* occupancy: U0 is learned after the first accepted
+				 * packet (see qbc_observe) */
+				if (occ && q_sent[q] > 0)
+					qbc[q].sent_any = true;
 				if (bql) {
 					/* limited: the budget was used up and was smaller
 					 * than the request; a zero budget keeps the last
@@ -1630,6 +1827,8 @@ uint32_t cbc_limit;	/* --cbc-limit, 0: use N_desc */
 uint32_t cbc_bql_hold_us = CBC_BQL_HOLD_US;	/* --cbc-bql-hold */
 uint32_t cbc_bql_min;	/* --cbc-bql-min, 0: 2 x tx_rs_thresh */
 uint32_t cbc_bql_busy;	/* --cbc-bql-busy */
+uint32_t cbc_src_occ;	/* --cbc-src occupancy: CBC on U' instead of completions */
+uint32_t qbc_u0_fixed;	/* --qbc-u0, 0: learn U0 */
 
 static const struct {
 	const char *name;

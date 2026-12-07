@@ -89,6 +89,11 @@ static const char usage[] =
 	"    --cbc-bql-min L : cbc_bql lower bound of L (default 2 x tx_rs_thresh)     \n"
 	"    --cbc-bql-busy : cbc_bql: no shrink in a hold window where L held packets \n"
 	"           back (the scheduler still had packets for the queue)             \n"
+	"    --cbc-src completion|occupancy : cbc, cbc_bql: outstanding packets from \n"
+	"           completions, Q - C (default), or from the queue occupancy of     \n"
+	"           rte_eth_tx_queue_count, U' (Octeon/cnxk: no T_poll)             \n"
+	"    --qbc-u0 N : qbc, cbc occupancy: queue count of an empty TxQ (cnxk: 189);\n"
+	"           default: learned, smallest count seen after the first send      \n"
 	"    --rej-add-step A : REJ additive window step (default %u)                   \n"
 	"    --rej-grow-streak K : REJ full transmits before growing W (default %u)     \n"
 	"    --pf-tree class|instance|default : PF mode, all pfc share the PF port(s);   \n"
@@ -332,6 +337,10 @@ enum {
 	OPT_CBC_BQL_MIN_NUM,
 #define OPT_CBC_BQL_BUSY "cbc-bql-busy"
 	OPT_CBC_BQL_BUSY_NUM,
+#define OPT_CBC_SRC "cbc-src"
+	OPT_CBC_SRC_NUM,
+#define OPT_QBC_U0 "qbc-u0"
+	OPT_QBC_U0_NUM,
 #define OPT_REJ_ADD "rej-add-step"
 	OPT_REJ_ADD_NUM,
 #define OPT_REJ_GROW "rej-grow-streak"
@@ -428,6 +437,8 @@ app_parse_args(int argc, char **argv)
 		{OPT_CBC_BQL_HOLD, 1, NULL, OPT_CBC_BQL_HOLD_NUM},
 		{OPT_CBC_BQL_MIN, 1, NULL, OPT_CBC_BQL_MIN_NUM},
 		{OPT_CBC_BQL_BUSY, 0, NULL, OPT_CBC_BQL_BUSY_NUM},
+		{OPT_CBC_SRC, 1, NULL, OPT_CBC_SRC_NUM},
+		{OPT_QBC_U0, 1, NULL, OPT_QBC_U0_NUM},
 		{OPT_REJ_ADD, 1, NULL, OPT_REJ_ADD_NUM},
 		{OPT_REJ_GROW, 1, NULL, OPT_REJ_GROW_NUM},
 		{OPT_PF_TREE, 1, NULL, OPT_PF_TREE_NUM},
@@ -573,6 +584,26 @@ app_parse_args(int argc, char **argv)
 
 			case OPT_CBC_BQL_BUSY_NUM:
 				cbc_bql_busy = 1;
+				break;
+
+			case OPT_CBC_SRC_NUM:
+				if (strcmp(optarg, "completion") == 0) {
+					cbc_src_occ = 0;
+				} else if (strcmp(optarg, "occupancy") == 0) {
+					cbc_src_occ = 1;
+				} else {
+					RTE_LOG(ERR, APP, "Invalid --cbc-src %s "
+						"(expected completion|occupancy)\n", optarg);
+					return -1;
+				}
+				break;
+
+			case OPT_QBC_U0_NUM:
+				if (atoi(optarg) <= 0) {
+					RTE_LOG(ERR, APP, "Invalid --qbc-u0 %s\n", optarg);
+					return -1;
+				}
+				qbc_u0_fixed = (uint32_t)atoi(optarg);
 				break;
 
 			case OPT_REJ_ADD_NUM:

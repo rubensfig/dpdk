@@ -101,6 +101,8 @@ extern uint32_t cbc_limit;	/* CBC limit L in packets, 0: N_desc */
 extern uint32_t cbc_bql_hold_us;	/* CBC/BQL: slack hold time before shrinking L */
 extern uint32_t cbc_bql_min;	/* CBC/BQL: lower bound of L, 0: 2 x tx_rs_thresh */
 extern uint32_t cbc_bql_busy;	/* CBC/BQL: 1: L does not shrink in a hold window where it bound */
+extern uint32_t qbc_u0_fixed;	/* QBC / CBC occupancy: empty-queue reading U0, 0: learned */
+extern uint32_t cbc_src_occ;	/* CBC: 1: outstanding = queue occupancy (rte_eth_tx_queue_count) */
 extern uint32_t rej_add_step;
 extern uint32_t rej_grow_streak;
 
