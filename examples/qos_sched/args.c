@@ -94,6 +94,9 @@ static const char usage[] =
 	"           rte_eth_tx_queue_count, U' (Octeon/cnxk: no T_poll)             \n"
 	"    --qbc-u0 N : qbc, cbc occupancy: queue count of an empty TxQ (cnxk: 63);\n"
 	"           default: learned, smallest count seen after the first send      \n"
+	"    --cbc-occ-eps N : cbc occupancy: reporting granularity eps = N x Delta  \n"
+	"           (default 3 = 189 on cnxk: a partly used SQB + 2 SQBs hysteresis);\n"
+	"           L stays >= eps + Delta, the BQL bound L > eps                   \n"
 	"    --rej-add-step A : REJ additive window step (default %u)                   \n"
 	"    --rej-grow-streak K : REJ full transmits before growing W (default %u)     \n"
 	"    --pf-tree class|instance|default : PF mode, all pfc share the PF port(s);   \n"
@@ -341,6 +344,8 @@ enum {
 	OPT_CBC_SRC_NUM,
 #define OPT_QBC_U0 "qbc-u0"
 	OPT_QBC_U0_NUM,
+#define OPT_CBC_OCC_EPS "cbc-occ-eps"
+	OPT_CBC_OCC_EPS_NUM,
 #define OPT_REJ_ADD "rej-add-step"
 	OPT_REJ_ADD_NUM,
 #define OPT_REJ_GROW "rej-grow-streak"
@@ -439,6 +444,7 @@ app_parse_args(int argc, char **argv)
 		{OPT_CBC_BQL_BUSY, 0, NULL, OPT_CBC_BQL_BUSY_NUM},
 		{OPT_CBC_SRC, 1, NULL, OPT_CBC_SRC_NUM},
 		{OPT_QBC_U0, 1, NULL, OPT_QBC_U0_NUM},
+		{OPT_CBC_OCC_EPS, 1, NULL, OPT_CBC_OCC_EPS_NUM},
 		{OPT_REJ_ADD, 1, NULL, OPT_REJ_ADD_NUM},
 		{OPT_REJ_GROW, 1, NULL, OPT_REJ_GROW_NUM},
 		{OPT_PF_TREE, 1, NULL, OPT_PF_TREE_NUM},
@@ -604,6 +610,14 @@ app_parse_args(int argc, char **argv)
 					return -1;
 				}
 				qbc_u0_fixed = (uint32_t)atoi(optarg);
+				break;
+
+			case OPT_CBC_OCC_EPS_NUM:
+				if (atoi(optarg) <= 0) {
+					RTE_LOG(ERR, APP, "Invalid --cbc-occ-eps %s\n", optarg);
+					return -1;
+				}
+				cbc_occ_eps = (uint32_t)atoi(optarg);
 				break;
 
 			case OPT_REJ_ADD_NUM:

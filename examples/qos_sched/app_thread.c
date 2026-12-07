@@ -729,7 +729,8 @@ qbc_observe(struct qbc_state *q, uint16_t port, int txq, bool *warned)
  * queue occupancy; 0 keeps the learned H.
  */
 static inline uint32_t
-qbc_cap(struct qbc_state *q, uint32_t b_req, uint32_t h_fixed)
+qbc_cap(struct qbc_state *q, uint32_t b_req, uint32_t h_fixed,
+		uint32_t floor_steps)
 {
 	if (h_fixed != 0 && q->have_u0) {	/* fixed H */
 		q->h = h_fixed;
@@ -740,7 +741,7 @@ qbc_cap(struct qbc_state *q, uint32_t b_req, uint32_t h_fixed)
 	if (!q->h_valid)
 		return b_req;
 	if (q->delta > 0)
-		q->h = RTE_MAX(q->h, QBC_H_FLOOR_STEPS * q->delta);
+		q->h = RTE_MAX(q->h, floor_steps * q->delta);
 	if (q->u >= q->h)
 		return 0;
 	return RTE_MIN(q->h - q->u, b_req);
@@ -753,7 +754,7 @@ qbc_budget(struct qbc_state *q, uint16_t port, int txq, uint32_t b_req,
 {
 	if (!qbc_observe(q, port, txq, warned))
 		return b_req;
-	return qbc_cap(q, b_req, h_fixed);
+	return qbc_cap(q, b_req, h_fixed, QBC_H_FLOOR_STEPS);
 }
 
 /* iv) Update the congestion boundary. */
@@ -901,13 +902,23 @@ cbc_bql_poll(struct cbc_state *c, uint64_t now, uint32_t freed, uint32_t eps,
  * T_poll. U' moves in steps of Delta (cnxk: one SQB, 63 packets) and is
  * rewritten by the HW only after a change of 2 SQBs (fc_hyst_bits = 1).
  *
+ * Reporting granularity eps (as tx_rs_thresh for BQL on the E810): an SQB is
+ * freed only once all its entries are used, and the count lags by 2 SQBs, so
+ * up to eps = 3 x Delta (189) sent packets stay counted until more packets
+ * are posted behind them. A drained queue can read U' = eps, and only a new
+ * post moves the count (E3_OCTEON_OCC_SMOKE2, 7 Dec 2026: counts frozen at
+ * 4 SQBs with L = 128 < eps, budget 0, instances stopped). As in BQL, L must
+ * stay above eps: L >= eps + Delta = 4 x Delta (252) leaves room for the post
+ * that brings the next report. --cbc-occ-eps N sets eps = N x Delta
+ * (default 3).
+ *
  *   fixed L (--mode cbc):  B_cap = min(B_req, max(0, L - U')), i.e. QBC with a
- *                          fixed H = L, floored at QBC_H_FLOOR_STEPS x Delta
+ *                          fixed H = L, floored at (N + 1) x Delta
  *   adaptive (cbc_bql):    L adapted as below, then the same budget
  *
- * Adaptive L, with eps = QBC_H_FLOOR_STEPS x Delta (the hysteresis):
+ * Adaptive L, with eps = N x Delta:
  *   a change of U' takes the place of a completion poll. If the budget bound
- *   since the last change and U' < eps (the queue nearly ran empty while
+ *   since the last change and U' <= eps (the queue drained, as far as the count can show, while
  *   packets were held back), L grows by the packets drained since the last
  *   change, D = (Q - Q_last) - (U' - U'_last), at least Delta.
  *   Over the hold window (--cbc-bql-hold):
@@ -917,7 +928,7 @@ cbc_bql_poll(struct cbc_state *c, uint64_t now, uint32_t freed, uint32_t eps,
  *     it never bound: L shrinks to U'_max + eps
  *   No adaptation while Delta is unknown (the count has not moved yet):
  *   the queue keeps L_max; eps = 2 would otherwise cut L to 2.
- *   L stays within [max(--cbc-bql-min, eps), L_max], L_max = min(--cbc-limit,
+ *   L stays within [max(--cbc-bql-min, eps + Delta), L_max], L_max = min(--cbc-limit,
  *   N_desc). Keep N_desc (SQB credit) above L_max + 2 SQBs, so that the SQB
  *   credit of tx_burst never binds before L.
  */
@@ -927,7 +938,7 @@ cbc_occ_bql_update(struct cbc_state *c, const struct qbc_state *s, uint64_t now,
 		struct ctrl_tc_stats *ts)
 {
 	const uint32_t step = s->delta ? s->delta : 1;
-	const uint32_t eps = QBC_H_FLOOR_STEPS * step;
+	const uint32_t eps = cbc_occ_eps * step;	/* reporting granularity */
 	const uint32_t u = s->u;
 	int64_t limit = c->limit;
 
@@ -952,7 +963,8 @@ cbc_occ_bql_update(struct cbc_state *c, const struct qbc_state *s, uint64_t now,
 			if (drained > 0)
 				ts->freed += (uint64_t)drained;
 		}
-		if (c->limited && u < eps) {	/* starved while held back */
+		if (c->limited && u <= eps) {	/* starved while held back: U' at or
+						 * below eps reads as drained */
 			limit += RTE_MAX(drained, (int64_t)step);
 			c->slack_start = now;
 			c->lowest_slack = UINT32_MAX;
@@ -992,7 +1004,7 @@ cbc_occ_bql_update(struct cbc_state *c, const struct qbc_state *s, uint64_t now,
 		c->held = false;
 	}
 
-	l_min = RTE_MAX(l_min, eps);
+	l_min = RTE_MAX(l_min, eps + step);	/* L > eps: a post can always follow */
 	limit = RTE_MAX(limit, (int64_t)l_min);
 	limit = RTE_MIN(limit, (int64_t)l_max);
 	c->limit = (uint32_t)limit;
@@ -1494,11 +1506,12 @@ app_mixed_thread_ctrl(struct thread_conf **confs, enum ctrl_kind kind,
 
 	if (occ && !bql)
 		printf("CBC (occupancy): N_desc=%" PRIu64 " L=%" PRIu64 " on U' = U - U0, "
-		       "floor %u x Delta, no T_poll\n", n_desc, cbc_l, QBC_H_FLOOR_STEPS);
+		       "eps %u x Delta, floor %u x Delta, no T_poll\n", n_desc, cbc_l,
+		       cbc_occ_eps, cbc_occ_eps + 1);
 	if (occ && bql)
 		printf("CBC/BQL (occupancy): N_desc=%" PRIu64 " L in [max(%u, %u x Delta), %u] "
-		       "hold=%u us busy=%u, no T_poll\n", n_desc, bql_min, QBC_H_FLOOR_STEPS,
-		       bql_max, cbc_bql_hold_us, cbc_bql_busy);
+		       "eps %u x Delta, hold=%u us busy=%u, no T_poll\n", n_desc, bql_min,
+		       cbc_occ_eps + 1, bql_max, cbc_occ_eps, cbc_bql_hold_us, cbc_bql_busy);
 	if (kind == CTRL_CBC && !bql && !occ)
 		printf("CBC: N_desc=%" PRIu64 " L=%" PRIu64 " T_poll=%u us\n", n_desc, cbc_l,
 		       cbc_poll_us);
@@ -1570,7 +1583,8 @@ app_mixed_thread_ctrl(struct thread_conf **confs, enum ctrl_kind kind,
 									bql_max, bql_hold_tsc,
 									cbc_bql_busy != 0,
 									&cs->tc[tc]);
-						cap = qbc_cap(s, b_req, c->limit);
+						cap = qbc_cap(s, b_req, c->limit,
+								cbc_occ_eps + 1);
 						break;
 					}
 
@@ -1837,6 +1851,7 @@ uint32_t cbc_bql_min;	/* --cbc-bql-min, 0: 2 x tx_rs_thresh */
 uint32_t cbc_bql_busy;	/* --cbc-bql-busy */
 uint32_t cbc_src_occ;	/* --cbc-src occupancy: CBC on U' instead of completions */
 uint32_t qbc_u0_fixed;	/* --qbc-u0, 0: learn U0 */
+uint32_t cbc_occ_eps = 3;	/* --cbc-occ-eps: reporting granularity, x Delta */
 
 static const struct {
 	const char *name;
