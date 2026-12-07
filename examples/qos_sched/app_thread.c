@@ -628,7 +628,8 @@ fresh_tx(struct thread_conf *conf, pending_tc_stats_t *s, struct pending_q *pq,
  * U0 is only right if the queue drained at some point after the first send.
  * Under overload from the start it may never drain, and U0 then holds the
  * standing queue, which adds to every H (and to L with --cbc-src occupancy).
- * --qbc-u0 N fixes U0 = N (cnxk idle SQ: 3 SQBs, 189; read it from the u0
+ * --qbc-u0 N fixes U0 = N (cnxk idle SQ reads 63, or 126 right after a
+ * drain because of the 2-SQB hysteresis: use 63; read it from the u0
  * gauge of an idle run) and turns off learning: a placeholder 0 read before
  * the HW first writes the counter must not lower it.
  *
@@ -914,6 +915,8 @@ cbc_bql_poll(struct cbc_state *c, uint64_t now, uint32_t freed, uint32_t eps,
  *       is a standing queue the NIC never needed; L shrinks by U'_min - eps
  *       (not with --cbc-bql-busy)
  *     it never bound: L shrinks to U'_max + eps
+ *   No adaptation while Delta is unknown (the count has not moved yet):
+ *   the queue keeps L_max; eps = 2 would otherwise cut L to 2.
  *   L stays within [max(--cbc-bql-min, eps), L_max], L_max = min(--cbc-limit,
  *   N_desc). Keep N_desc (SQB credit) above L_max + 2 SQBs, so that the SQB
  *   credit of tx_burst never binds before L.
@@ -1557,7 +1560,12 @@ app_mixed_thread_ctrl(struct thread_conf **confs, enum ctrl_kind kind,
 							cap = b_req;
 							break;
 						}
-						if (bql && s->have_u0)
+						/* no adaptation before Delta is known: a queue
+						 * whose count never moved (cnxk: below one SQB,
+						 * e.g. VoIP) would get eps = 2 and L cut to 2
+						 * (E3_OCTEON_OCC_SMOKE, 7 Dec 2026); it keeps
+						 * L_max until its count moves */
+						if (bql && s->have_u0 && s->delta > 0)
 							cbc_occ_bql_update(c, s, now, bql_min,
 									bql_max, bql_hold_tsc,
 									cbc_bql_busy != 0,

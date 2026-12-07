@@ -92,7 +92,7 @@ static const char usage[] =
 	"    --cbc-src completion|occupancy : cbc, cbc_bql: outstanding packets from \n"
 	"           completions, Q - C (default), or from the queue occupancy of     \n"
 	"           rte_eth_tx_queue_count, U' (Octeon/cnxk: no T_poll)             \n"
-	"    --qbc-u0 N : qbc, cbc occupancy: queue count of an empty TxQ (cnxk: 189);\n"
+	"    --qbc-u0 N : qbc, cbc occupancy: queue count of an empty TxQ (cnxk: 63);\n"
 	"           default: learned, smallest count seen after the first send      \n"
 	"    --rej-add-step A : REJ additive window step (default %u)                   \n"
 	"    --rej-grow-streak K : REJ full transmits before growing W (default %u)     \n"
