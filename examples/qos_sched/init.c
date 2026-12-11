@@ -699,11 +699,14 @@ app_init_port(uint16_t portid, struct rte_mempool *mp, bool hqos_init)
 	 * The TM hierarchy is the cnxk (Octeon) one. iavf rejects it (3 levels,
 	 * no priorities in the VF): there PMDLink sets the priorities after the
 	 * port starts, and with --txq-map hplp only HP and LP queues exist.
+	 * ice rejects it too: no bucket sizes in a shaper profile, and leaves
+	 * only at its own leaf level (pf_tree.c builds an ice tree with --pf-*).
 	 */
 	if (pf_conf.shape == PF_TREE_OFF)
 		txq_map_apply(dev_info.driver_name);
 
-	if (strstr(dev_info.driver_name, "iavf") == NULL)
+	if (strstr(dev_info.driver_name, "iavf") == NULL &&
+	    strcmp(dev_info.driver_name, "net_ice") != 0)
 		app_init_port_tm(portid);
 	else
 		RTE_LOG(INFO, APP, "Port %u: %s: no TM hierarchy\n", portid,
@@ -1071,7 +1074,8 @@ int app_init(void)
 		while (link.link_status == 0 && retry_count--) {
 			rte_delay_ms(retry_delay);
 			ret = rte_eth_link_get(qos_conf[i].tx_port, &link);
-			rte_exit(EXIT_FAILURE,
+			if (ret < 0)
+				rte_exit(EXIT_FAILURE,
 				 "rte_eth_link_get: err=%d, port=%u: %s\n",
 				 ret, qos_conf[i].tx_port, rte_strerror(-ret));
 		}
